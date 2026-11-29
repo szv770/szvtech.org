@@ -17,6 +17,9 @@ export const SOUNDS = [
   { id: 'buzzer',   name: 'Wrong answer', label: 'BZZT' },
   { id: 'ding',     name: 'Right answer', label: 'DING' },
   { id: 'test',     name: 'Speaker test', label: 'TEST' },
+  { id: 'dubsiren', name: 'Dub siren',    label: 'SIREN' },
+  { id: 'rewind',   name: 'Rewind',       label: 'REWIND' },
+  { id: 'bighorn',  name: 'Big tune',     label: 'BIGTUNE' },
 ];
 
 // ---- cached buffers ---------------------------------------------------------
@@ -84,6 +87,7 @@ function voice(ctx, dest, level) {
       const s = ctx.createBufferSource(); s.buffer = buf; s.loop = loop;
       s.start(start); if (stop != null) s.stop(stop); sources.push(s); return v.keep(s);
     },
+    delay(sec, max = 1) { const d = ctx.createDelay(max); d.delayTime.value = sec; return v.keep(d); },
     shaper(k) { const w = ctx.createWaveShaper(); w.curve = curve(ctx, k); w.oversample = '2x'; return v.keep(w); },
     panner(pan) {
       if (!ctx.createStereoPanner) return v.gain(1);
@@ -342,11 +346,131 @@ const SYNTH = {
     o.connect(g); g.connect(v.out);
     return 0.75 + 1.2 + 0.02;
   },
+  // ---- sound-system specials ----
+  // Dub siren: a square wave swept up and down by an LFO that changes speed,
+  // into a dark ~300 ms feedback echo that fades out.
+  dubsiren(v) {
+    const { t0 } = v;
+    const S = 1.7, D = 2.9;                       // siren length, total with echo
+    const o = v.osc('square', 620, t0, t0 + S + 0.05);
+    const lfo = v.osc('triangle', 2.2, t0, t0 + S + 0.05);
+    lfo.frequency.setValueAtTime(2.2, t0 + 0.6);  // slow "weeoo", then fast warble,
+    lfo.frequency.linearRampToValueAtTime(7, t0 + 0.8);
+    lfo.frequency.setValueAtTime(7, t0 + 1.2);    // then winds back down
+    lfo.frequency.linearRampToValueAtTime(3, t0 + S);
+    const depth = v.gain(280); lfo.connect(depth); depth.connect(o.frequency);
+    o.frequency.setValueAtTime(620, t0 + 1.2);
+    o.frequency.linearRampToValueAtTime(760, t0 + S);
+    const lp = v.filter('lowpass', 2200, 0.8), tame = v.filter('highshelf', 3000, 0.707, -6);
+    const env = v.gain(0);
+    hold(env.gain, t0, 0.02, 1, t0 + S, 0.08);
+    o.connect(lp); lp.connect(tame); tame.connect(env); env.connect(v.out);
+    // dub echo: dark feedback loop, its return faded to silence by the end
+    const dl = v.delay(0.3), fbTone = v.filter('lowpass', 1800, 0.707), fbHp = v.filter('highpass', 300, 0.707);
+    const fb = v.gain(0.45), wet = v.gain(0);
+    wet.gain.setValueAtTime(0.5, t0);
+    wet.gain.setValueAtTime(0.5, t0 + S);
+    wet.gain.exponentialRampToValueAtTime(0.004, t0 + D - 0.02);
+    wet.gain.linearRampToValueAtTime(0, t0 + D);
+    env.connect(dl); dl.connect(fbTone); fbTone.connect(fbHp); fbHp.connect(fb); fb.connect(dl);
+    fbHp.connect(wet); wet.connect(v.out);
+    return D + 0.02;
+  },
+  // Rewind / pull up: a short skanking chord and kick, the record brakes, then
+  // spins back fast (rising chirp with the hand's chop), ending on two scratches.
+  rewind(v) {
+    const { t0 } = v;
+    const D = 1.3;
+    const deck = v.gain(1), lp = v.filter('lowpass', 3200, 0.9), env = v.gain(0);
+    deck.connect(lp); lp.connect(env); env.connect(v.out);
+    const oscs = [];
+    for (const [f, a] of [[220, 0.3], [261.63, 0.25], [329.63, 0.25], [110, 0.35]]) {
+      for (const c of [-6, 6]) {
+        const o = v.osc('sawtooth', f, t0, t0 + D + 0.05); o.detune.setValueAtTime(c, t0);
+        const g = v.gain(a); o.connect(g); g.connect(deck); oscs.push([o, c]);
+      }
+    }
+    // record speed as detune (cents): play, brake, spin back, scratch
+    const pts = [[0.26, 0], [0.42, -1500], [0.47, -1700], [0.9, 2200], [1.0, 600], [1.06, 1800], [1.13, 300], [1.2, 1600], [D, -600]];
+    for (const [o, c] of oscs) {
+      o.detune.setValueAtTime(c, t0 + 0.26);
+      for (const [t, cents] of pts.slice(1)) o.detune.linearRampToValueAtTime(c + cents, t0 + t);
+    }
+    lp.frequency.setValueAtTime(3200, t0);
+    lp.frequency.exponentialRampToValueAtTime(700, t0 + 0.45);
+    lp.frequency.exponentialRampToValueAtTime(5000, t0 + 0.9);
+    lp.frequency.setValueAtTime(3500, t0 + 1.0);
+    // amplitude: two offbeat stabs, the brake, the chopped spin, scratch strokes
+    const g = env.gain;
+    g.setValueAtTime(0, t0);
+    g.linearRampToValueAtTime(0.9, t0 + 0.008); g.linearRampToValueAtTime(0.45, t0 + 0.1);
+    g.linearRampToValueAtTime(0.9, t0 + 0.135); g.linearRampToValueAtTime(0.55, t0 + 0.26);
+    g.linearRampToValueAtTime(0.3, t0 + 0.47);
+    for (let t = 0.5, k = 0; t + 0.02 < 0.88; t += 0.075 - k * 0.006, k++) {  // hand chop, speeding up
+      g.linearRampToValueAtTime(0.25, t0 + t); g.linearRampToValueAtTime(0.85, t0 + t + 0.02);
+    }
+    g.linearRampToValueAtTime(0.9, t0 + 0.9); g.linearRampToValueAtTime(0.1, t0 + 0.99);
+    for (const [a, b] of [[1.0, 1.06], [1.07, 1.13], [1.14, 1.2], [1.21, D - 0.02]]) {
+      g.linearRampToValueAtTime(0.9, t0 + a + 0.01); g.linearRampToValueAtTime(0.05, t0 + b);
+    }
+    g.linearRampToValueAtTime(0, t0 + D);
+    kick(v, v.out, t0, 0.6);
+    kick(v, v.out, t0 + 0.24, 0.45);
+    // vinyl friction: band-passed noise that follows the spin
+    const n = v.noise(t0 + 0.4, t0 + D + 0.02);
+    const bp = v.filter('bandpass', 900, 1.4), ng = v.gain(0);
+    bp.frequency.setValueAtTime(500, t0 + 0.42);
+    bp.frequency.exponentialRampToValueAtTime(4000, t0 + 0.9);
+    bp.frequency.setValueAtTime(1500, t0 + 1.0);
+    ng.gain.setValueAtTime(0, t0 + 0.42);
+    ng.gain.linearRampToValueAtTime(0.35, t0 + 0.85);
+    ng.gain.linearRampToValueAtTime(0.1, t0 + 1.0);
+    ng.gain.linearRampToValueAtTime(0.25, t0 + 1.12);
+    ng.gain.linearRampToValueAtTime(0, t0 + D);
+    n.connect(bp); bp.connect(ng); ng.connect(v.out);
+    return D + 0.05;
+  },
+  // Dancehall horn combo: "bap-bap-bap-baaaap", brassy and filter-swelled,
+  // the last blast falling away at the end.
+  bighorn(v) {
+    const { t0 } = v;
+    const hits = [[0, 0.1], [0.15, 0.1], [0.3, 0.1], [0.45, 0.1], [0.62, 0.92]];
+    const end = t0 + 0.62 + 0.92;
+    const env = v.gain(0), drive = v.gain(1.8), sh = v.shaper(2.5);
+    const lp = v.filter('lowpass', 1200, 1.1);
+    const body = v.filter('peaking', 800, 1, 3), tame = v.filter('highshelf', 4500, 0.707, -6);
+    env.connect(drive); drive.connect(sh); sh.connect(lp); lp.connect(body); body.connect(tame); tame.connect(v.out);
+    const voices = [['sawtooth', 523.25, 0.32, 0], ['sawtooth', 523.25, 0.28, 9], ['square', 261.63, 0.22, -4], ['sawtooth', 783.99, 0.14, 3]];
+    for (const [type, f, a, cents] of voices) {
+      const o = v.osc(type, f, t0, end + 0.05);
+      o.detune.setValueAtTime(cents, t0);
+      for (const [s] of hits) {                    // quick lip "scoop" into each note
+        o.detune.setValueAtTime(cents - 80, t0 + s);
+        o.detune.linearRampToValueAtTime(cents, t0 + s + 0.035);
+      }
+      o.detune.setValueAtTime(cents, end - 0.3);   // last blast falls away
+      o.detune.linearRampToValueAtTime(cents - 250, end);
+      const g = v.gain(a); o.connect(g); g.connect(env);
+    }
+    env.gain.setValueAtTime(0, t0);
+    lp.frequency.setValueAtTime(1200, t0);
+    for (const [s, d] of hits) {
+      env.gain.setValueAtTime(0, t0 + s);
+      env.gain.linearRampToValueAtTime(1, t0 + s + 0.01);
+      env.gain.setValueAtTime(1, t0 + s + d - 0.03);
+      env.gain.linearRampToValueAtTime(0, t0 + s + d);
+      lp.frequency.setValueAtTime(1000, t0 + s);    // brass swell: brightens on attack
+      lp.frequency.exponentialRampToValueAtTime(4200, t0 + s + 0.03);
+      lp.frequency.exponentialRampToValueAtTime(2400, t0 + s + Math.min(d, 0.25));
+    }
+    return end - t0 + 0.05;
+  },
 };
 
 // Per-sound output level, calibrated so every sound peaks around -3 dBFS.
 const LEVEL = {
   chime: 0.887, airhorn: 0.395, applause: 1.4, drumroll: 0.43, rimshot: 0.455, tada: 1.106, buzzer: 0.59, ding: 0.878, test: 1.22,
+  dubsiren: 0.2496, rewind: 0.41, bighorn: 0.384,
 };
 
 export function playSound(ctx, dest, id) {

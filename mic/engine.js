@@ -10,9 +10,9 @@
    the device offers ("interactive"); the browser + Bluetooth add the rest.  */
 
 import { HowlTracker, covered, detectDelays } from '/mic/howl.js?v=571eaa1d3e';
-import { createEffect } from '/mic/fx.js?v=e521fc5053';
+import { createEffect } from '/mic/fx.js?v=3452970d16';
 import { EchoGuard } from '/mic/echo.js?v=07107f0b7c';
-import { playSound } from '/mic/sfx.js?v=bd6931399e';
+import { playSound } from '/mic/sfx.js?v=eb62d9ca90';
 
 const AC = window.AudioContext || window.webkitAudioContext;
 const dbToGain = (db) => Math.pow(10, db / 20);

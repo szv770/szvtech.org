@@ -8,8 +8,9 @@
 // Every effect is loudness-matched to 'none' at speaking level and stays below
 // clipping. fx.latencyMs is the average delay the effect adds to the voice.
 // Echo safety (phone mic -> Bluetooth speaker): no effect has a long delay or
-// a long feedback loop; the only tails are short reverbs (<= 1.5 s, <= 30% wet)
-// and tiny comb filters (< 10 ms).
+// a long feedback loop; the only tails are short reverbs (<= 1.5 s, <= 30% wet),
+// tiny comb filters (< 10 ms) and one light, band-limited dub echo (Sound
+// System: 375 ms, feedback 0.2, 17% wet, gone in about 1.5 s).
 
 export const EFFECTS = [
   { id: 'none',       name: 'Natural',     group: 'Classic',   hint: 'Your real voice' },
@@ -29,6 +30,7 @@ export const EFFECTS = [
   { id: 'kid',        name: 'Little kid',  group: 'Silly',     hint: 'Small and bright' },
   { id: 'oldman',     name: 'Old man',     group: 'Silly',     hint: 'Shaky and thin' },
   { id: 'duck',       name: 'Duck',        group: 'Silly',     hint: 'Quack quack' },
+  { id: 'soundsystem', name: 'Sound System', group: 'Vibes',    hint: 'Dancehall MC' },
 ];
 
 // Per-context cache of generated buffers (saw/fade shapes, noise, impulses).
@@ -416,12 +418,40 @@ const BUILD = {
       b.biquad('peaking', 1500, 3, 7), b.biquad('peaking', 900, 1, -3),
     ], TRIM.duck);
   },
+  // ---- Vibes ----
+  // An MC on a big reggae sound system: warm deep low end, a little presence,
+  // punchy compression, gentle tube-ish warmth and a light dub echo.
+  soundsystem(b) {
+    const { ctx } = b;
+    const input = b.gain(1);
+    const rumble = b.biquad('highpass', 70, 0.707);
+    const bass = b.biquad('lowshelf', 110, 0.707, 6);
+    const presence = b.biquad('peaking', 2800, 0.9, 2.5);
+    const harsh = b.biquad('peaking', 7000, 1, -3);
+    const comp = b.keep(ctx.createDynamicsCompressor());
+    comp.threshold.value = -20; comp.knee.value = 8; comp.ratio.value = 3.5;
+    comp.attack.value = 0.004; comp.release.value = 0.15;
+    const drive = b.gain(1), warmth = shaper(b, softClipCurve(ctx, 1.2, 0.9));
+    const sum = b.gain(1);
+    b.chain(input, rumble, bass, presence, harsh, comp, drive, warmth, sum);
+    // dub echo: band-limited (250 Hz..2.5 kHz) feedback, never self-oscillating
+    const send = b.biquad('highpass', 250, 0.707);
+    const dl = b.delay(0.375, 1);
+    const fbLp = b.biquad('lowpass', 2500, 0.707), fbHp = b.biquad('highpass', 250, 0.707);
+    const fb = b.gain(0.2), wet = b.gain(0.17);
+    b.chain(warmth, send, dl, fbLp, fbHp, fb, dl);
+    b.chain(fbHp, wet, sum);
+    const trim = b.gain(TRIM.soundsystem), lim = limiter(b), out = b.gain(1);
+    b.chain(sum, trim, lim, out);
+    // DynamicsCompressor look-ahead (~6 ms in Chromium); the echo is not counted.
+    return { input, output: out, latencyMs: 6 };
+  },
 };
 
 // Output trims that match each new voice's loudness to Natural (measured).
 const TRIM = {
   monster: 0.75, alien: 1.32, ghost: 1.6, darklord: 0.48, cyborg: 0.85, spaceradio: 0.39,
-  helium: 1.22, kid: 1.1, oldman: 1.4, duck: 1.55,
+  helium: 1.22, kid: 1.1, oldman: 1.4, duck: 1.55, soundsystem: 0.58,
 };
 
 export function createEffect(ctx, id) {
