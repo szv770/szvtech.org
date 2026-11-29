@@ -35,6 +35,7 @@ export const TOOLS = [
   { id: 'qr',      path: '/qr/',      name: 'QR',      blurb: 'Make & scan, on your device', icon: 'qr', live: true, related: ['url', 'nfc'] },
   { id: 'convert', path: '/convert/', name: 'Convert', blurb: 'Type anything: 5 ft 11 in to cm', icon: 'convert', live: true, related: ['shiurim', 'maaser'],
     demo: ['5 ft 11 in → 180.3 cm', '72 °F → 22.2 °C', '1 cup → 236.6 ml', '26.2 mi → 42.16 km', '150 lb → 68.04 kg'] },
+  { id: 'mic',      path: '/mic/',      name: 'Mic',      blurb: 'Your phone is the mic, any Bluetooth speaker is the PA', icon: 'mic', live: true, featured: true, related: ['timer', 'net', 'qr'] },
   { id: 'nfc',      path: '/nfc/',      name: 'NFC',      blurb: 'Read, write & lock NFC tags. Build a tap-to-share card', icon: 'nfc', live: true, featured: true, related: ['url', 'qr', 'convert'] },
   { id: 'url',      path: '/url/',      name: 'Links',    blurb: 'Your own short links: szvtech.org/url/anything', icon: 'link', live: true, related: ['qr', 'nfc'] },
   { id: 'gematria', path: '/gematria/', name: 'Gematria', blurb: 'Type a word, get its value & words that match', icon: 'gematria', live: true, related: ['hebtype', 'luach', 'tehillim'] },
@@ -75,6 +76,7 @@ export const ICONS = {
   hourglass: `<svg ${A}><path d="M7 3.5h10M7 20.5h10M8 3.5c0 4 4 5 4 8.5s-4 4.5-4 8.5M16 3.5c0 4-4 5-4 8.5s4 4.5 4 8.5"/></svg>`,
   measure: `<svg ${A}><path d="M5 6h14l-1.6 12.2a2 2 0 0 1-2 1.8H8.6a2 2 0 0 1-2-1.8zM5.8 11h12.4"/></svg>`,
   note: `<svg ${A}><path d="M6 3.5h8.5L19 8v12.5H6zM14 3.5V8h5M9 12.5h7M9 16h5"/></svg>`,
+  mic: `<svg ${A}><rect x="9" y="3" width="6" height="11.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>`,
   tool: `<svg ${A}><path d="M14.5 6.5a4 4 0 0 0-5.3 5.3L3.5 17.5l3 3 5.7-5.7a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.5-.5-.5-2.5z"/></svg>`,
 };
 export const icon = (t) => ICONS[t.icon] || ICONS.tool;

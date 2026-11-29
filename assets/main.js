@@ -3,7 +3,7 @@
    One rAF loop (GSAP ticker) drives Lenis, WebGL, cursor, marquee & FX.
    ========================================================================== */
 
-import { TOOLS, liveTools, soonTools, icon as toolIcon } from '/assets/tools.js?v=aa1eac7a80';
+import { TOOLS, liveTools, soonTools, icon as toolIcon } from '/assets/tools.js?v=056b3b64fb';
 
 const RM = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const FINE = matchMedia('(hover: hover) and (pointer: fine)').matches;
@@ -2113,6 +2113,11 @@ const ToolsUI = (() => {
         m.textContent = `${HEB[h.month] || h.month} ${h.year}`;
         c.textContent = `${g.weekday}, ${g.month} ${g.day}`;
       } };
+    },
+    mic(live) {
+      // a calm equalizer that "talks": CSS-animated bars (static under reduced motion)
+      live.innerHTML = '<span class="tw-mic"><span class="tw-mic-bars">' + '<i></i>'.repeat(14) + '</span><span class="tw-mic-t mono"><b>Go live</b>phone &rarr; speaker</span></span>';
+      return null;
     },
     nfc(live) {
       live.innerHTML = '<span class="tw-nfc"><span class="tw-nfc-arcs"><i></i><i></i><i></i></span><span class="tw-nfc-t mono"><b>Tap a tag</b>read · write · lock</span></span>';

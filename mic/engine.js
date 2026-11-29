@@ -1,0 +1,423 @@
+/* /mic — the live audio engine.
+
+   phone mic ─► low-cut ─► 5-band EQ ─► squeal notches ─► voice effect ─► volume
+            ─► leveler (gentle compressor) ─┬─► talk gate ─► soft clipper ─► master ─► speaker
+                                            └─► meter / recorder taps
+   sound buttons + test tones ────────────────────────────► soft clipper (never gated)
+
+   Everything is native Web Audio nodes (no worklets) so it runs in Chrome,
+   Firefox and Safari, on phones too. The context asks for the lowest latency
+   the device offers ("interactive"); the browser + Bluetooth add the rest.  */
+
+import { HowlTracker, covered, detectDelays } from '/mic/howl.js?v=571eaa1d3e';
+import { createEffect } from '/mic/fx.js?v=311af16924';
+import { playSound } from '/mic/sfx.js?v=bd6931399e';
+
+const AC = window.AudioContext || window.webkitAudioContext;
+const dbToGain = (db) => Math.pow(10, db / 20);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+export const EQ_BANDS = [
+  { id: 'bass',     name: 'Bass',     type: 'lowshelf',  hz: 120 },
+  { id: 'low',      name: 'Warmth',   type: 'peaking',   hz: 400,  q: 1.0 },
+  { id: 'mid',      name: 'Body',     type: 'peaking',   hz: 1200, q: 1.0 },
+  { id: 'presence', name: 'Clarity',  type: 'peaking',   hz: 3200, q: 1.1 },
+  { id: 'air',      name: 'Air',      type: 'highshelf', hz: 8000 },
+];
+export const EQ_PRESETS = [
+  { id: 'flat',      name: 'Flat',       g: [0, 0, 0, 0, 0] },
+  { id: 'clear',     name: 'Clear voice', g: [-3, -2, 0, 4, 2] },
+  { id: 'warm',      name: 'Warm',       g: [3, 2, 0, -1, -2] },
+  { id: 'boom',      name: 'Small speaker', g: [-6, -1, 2, 3, 0] },
+  { id: 'big',       name: 'Big room',   g: [-4, -3, 1, 2, -2] },
+];
+
+export const supported = () => !!(AC && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+export const canPickOutput = () => !!(AC && ('setSinkId' in AC.prototype));
+export const isSecure = () => window.isSecureContext !== false;
+
+export class MicEngine extends EventTarget {
+  constructor(s) {
+    super();
+    this.s = { ...s };        // settings snapshot (owned by the UI; we read what we need)
+    this.ctx = null; this.stream = null; this.src = null;
+    this.notchHz = []; this.notchAt = 0; this.howlTimes = [];
+    this.effect = null; this.timer = 0; this.talking = false;
+    this.tracker = new HowlTracker();
+  }
+
+  emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
+  get live() { return !!(this.ctx && this.stream); }
+
+  /* ---------- build the graph (once per context) ---------- */
+  ensureContext() {
+    if (this.ctx) return this.ctx;
+    let ctx;
+    try { ctx = new AC({ latencyHint: 'interactive' }); } catch { ctx = new AC(); }
+    this.ctx = ctx;
+    const g = (v = 1) => { const n = ctx.createGain(); n.gain.value = v; return n; };
+
+    this.trim = g(1);
+    this.lowCut = ctx.createBiquadFilter(); this.lowCut.type = 'highpass'; this.lowCut.Q.value = 0.7;
+    this.eq = EQ_BANDS.map((b) => {
+      const f = ctx.createBiquadFilter(); f.type = b.type; f.frequency.value = b.hz;
+      if (b.q) f.Q.value = b.q; f.gain.value = 0; return f;
+    });
+    this.notches = [0, 1, 2, 3, 4, 5].map(() => {
+      const f = ctx.createBiquadFilter(); f.type = 'peaking'; f.frequency.value = 1000; f.Q.value = 14; f.gain.value = 0; return f;
+    });
+    this.fxIn = g(1); this.fxOut = g(1);
+    this.boost = g(1);
+    this.leveler = ctx.createDynamicsCompressor();
+    this.talk = g(0);
+    this.duck = g(1);           // squeal emergency duck
+    this.clip = ctx.createWaveShaper();
+    this.clip.curve = softClipCurve(); this.clip.oversample = 'none';
+    this.master = g(1);
+    this.sfxBus = g(1);
+    this.meter = ctx.createAnalyser(); this.meter.fftSize = 1024; this.meter.smoothingTimeConstant = 0;
+    this.spec = ctx.createAnalyser(); this.spec.fftSize = 4096; this.spec.smoothingTimeConstant = 0;
+    this.spec.minDecibels = -120; this.spec.maxDecibels = 0;
+
+    // chain
+    let prev = this.trim;
+    for (const n of [this.lowCut, ...this.eq, ...this.notches]) { prev.connect(n); prev = n; }
+    prev.connect(this.fxIn);
+    prev.connect(this.spec);                       // squeal watch: before the effect
+    this.fxIn.connect(this.fxOut);                 // "Natural" until an effect is set
+    this.fxOut.connect(this.boost);
+    this.boost.connect(this.leveler);
+    this.leveler.connect(this.meter);
+    this.leveler.connect(this.talk);
+    this.talk.connect(this.duck);
+    this.duck.connect(this.clip);
+    this.sfxBus.connect(this.clip);
+    this.clip.connect(this.master);
+    this.master.connect(ctx.destination);
+
+    this.buf = new Float32Array(this.meter.fftSize);
+    this.fbuf = new Float32Array(this.spec.frequencyBinCount);
+
+    ctx.addEventListener?.('statechange', () => this.emit('state', ctx.state));
+    this.apply();
+    return ctx;
+  }
+
+  /* ---------- settings ---------- */
+  set(patch) { Object.assign(this.s, patch); if (this.ctx) this.apply(patch); }
+  apply(p = null) {
+    const s = this.s, t = this.ctx.currentTime, k = (key) => !p || key in p;
+    const ramp = (param, v) => { param.cancelScheduledValues(t); param.setTargetAtTime(v, t, 0.03); };
+    if (k('boost')) ramp(this.boost.gain, dbToGain(clamp(+s.boost || 0, -12, 24)));
+    if (k('eq')) this.eq.forEach((f, i) => ramp(f.gain, clamp(+(s.eq?.[i]) || 0, -12, 12)));
+    if (k('lowCut')) ramp(this.lowCut.frequency, s.lowCut ? 100 : 20);
+    if (k('leveler')) {
+      const L = this.leveler, on = s.leveler !== false;
+      L.threshold.value = on ? -26 : 0; L.knee.value = on ? 12 : 0; L.ratio.value = on ? 3.5 : 1;
+      L.attack.value = 0.004; L.release.value = 0.18;
+    }
+    if (k('guard') && !s.guard) this.clearNotches();
+    if (k('effect')) this.setEffect(s.effect || 'none');
+  }
+
+  setEffect(id) {
+    if (!this.ctx) return;
+    if (this.effect && this.effect.id === id) return;
+    const old = this.effect;
+    let next = null;
+    if (id && id !== 'none') {
+      try { next = createEffect(this.ctx, id); next.id = id; } catch (e) { console.warn('effect', e); next = null; }
+    }
+    // swap with a tiny crossfade so there's no click
+    const t = this.ctx.currentTime;
+    this.fxOut.gain.cancelScheduledValues(t);
+    this.fxOut.gain.setTargetAtTime(0, t, 0.012);
+    setTimeout(() => {
+      try { this.fxIn.disconnect(); } catch {}
+      if (old) { try { old.output.disconnect(); } catch {} try { old.dispose(); } catch {} }
+      if (next) { this.fxIn.connect(next.input); next.output.connect(this.fxOut); }
+      else this.fxIn.connect(this.fxOut);
+      this.effect = next;
+      const t2 = this.ctx.currentTime;
+      this.fxOut.gain.cancelScheduledValues(t2);
+      this.fxOut.gain.setTargetAtTime(1, t2, 0.02);
+      this.emit('effect', { id: next ? id : 'none', latencyMs: next ? next.latencyMs || 0 : 0 });
+    }, 60);
+  }
+
+  /* ---------- mic ---------- */
+  constraints() {
+    const s = this.s;
+    const c = {
+      echoCancellation: !!s.aec, noiseSuppression: !!s.ns, autoGainControl: !!s.agc,
+      channelCount: { ideal: 1 }, latency: { ideal: 0.01 },
+    };
+    if (s.input) c.deviceId = { exact: s.input };
+    return { audio: c, video: false };
+  }
+
+  /** Call from a tap/click (browsers only allow audio to start from a gesture). */
+  async start() {
+    if (!supported()) throw Object.assign(new Error('unsupported'), { code: 'unsupported' });
+    const ctx = this.ensureContext();
+    try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch {}
+    const resumed = ctx.state !== 'running' ? ctx.resume().catch(() => {}) : null;
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia(this.constraints()); }
+    catch (e) {
+      // a remembered mic that's gone: fall back to the default one
+      if (this.s.input && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) {
+        this.s.input = ''; this.emit('input-reset');
+        stream = await navigator.mediaDevices.getUserMedia(this.constraints());
+      } else throw e;
+    }
+    await resumed;
+    if (ctx.state !== 'running') { try { await ctx.resume(); } catch {} }
+    this.attach(stream);
+    if (this.s.output) this.setOutput(this.s.output).catch(() => {});
+    this.loop();
+    return this.info();
+  }
+
+  attach(stream) {
+    if (this.src) { try { this.src.disconnect(); } catch {} }
+    if (this.stream && this.stream !== stream) this.stream.getTracks().forEach((t) => t.stop());
+    this.stream = stream;
+    this.src = this.ctx.createMediaStreamSource(stream);
+    this.src.connect(this.trim);
+    const track = stream.getAudioTracks()[0];
+    if (track) {
+      track.addEventListener('ended', () => { if (this.stream === stream) this.emit('ended'); });
+      track.addEventListener('mute', () => this.emit('muted', true));
+      track.addEventListener('unmute', () => this.emit('muted', false));
+    }
+  }
+
+  /** Re-open the mic with new cleanup settings or a different mic, without stopping. */
+  async reopen(patch = {}) {
+    Object.assign(this.s, patch);
+    if (!this.live) return;
+    const old = this.stream;
+    let stream;
+    try {
+      // some phones only allow one capture at a time: release first
+      old.getTracks().forEach((t) => t.stop());
+      stream = await navigator.mediaDevices.getUserMedia(this.constraints());
+    } catch (e) {
+      if (this.s.input) { this.s.input = ''; this.emit('input-reset'); stream = await navigator.mediaDevices.getUserMedia(this.constraints()); }
+      else throw e;
+    }
+    this.attach(stream);
+    return this.info();
+  }
+
+  info() {
+    const track = this.stream && this.stream.getAudioTracks()[0];
+    const st = (track && track.getSettings && track.getSettings()) || {};
+    return {
+      label: (track && track.label) || '', deviceId: st.deviceId || '',
+      sampleRate: this.ctx ? this.ctx.sampleRate : 0,
+      aec: st.echoCancellation, ns: st.noiseSuppression, agc: st.autoGainControl,
+    };
+  }
+
+  stop() {
+    clearInterval(this.timer); this.timer = 0;
+    this.setTalk(false);
+    if (this.src) { try { this.src.disconnect(); } catch {} this.src = null; }
+    if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
+    // keep the context (sound buttons + tests still work); just let it idle
+  }
+
+  setTalk(on) {
+    this.talking = !!on;
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.talk.gain.cancelScheduledValues(t);
+    this.talk.gain.setTargetAtTime(on ? 1 : 0, t, on ? 0.008 : 0.02);
+  }
+
+  async resume() { if (this.ctx && this.ctx.state !== 'running') { try { await this.ctx.resume(); } catch {} } return this.ctx && this.ctx.state; }
+
+  /* ---------- output picker (desktop Chrome/Edge; phones follow the system) ---------- */
+  async setOutput(id) {
+    this.s.output = id || '';
+    if (!this.ctx || !canPickOutput()) return false;
+    await this.ctx.setSinkId(id || '');
+    return true;
+  }
+
+  /* ---------- meters + squeal guard ---------- */
+  loop() {
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.watch(), 40);
+  }
+  watch() {
+    if (!this.live || !this.s.guard || !this.talking) { this.tracker.reset(); return; }
+    this.spec.getFloatFrequencyData(this.fbuf);
+    const hit = this.tracker.push(this.fbuf, this.ctx.sampleRate, this.spec.fftSize, performance.now());
+    if (hit) this.squeal(hit.hz);
+  }
+  squeal(hz) {
+    const now = performance.now();
+    this.howlTimes = this.howlTimes.filter((x) => now - x < 6000).concat(now);
+    if (!covered(hz, this.notchHz)) {
+      const i = this.notchAt++ % this.notches.length;
+      const f = this.notches[i], t = this.ctx.currentTime;
+      this.notchHz[i] = hz;
+      f.frequency.setValueAtTime(hz, t);
+      f.gain.cancelScheduledValues(t); f.gain.setTargetAtTime(-22, t, 0.01);
+    } else {
+      // same squeal again: deepen the existing notch
+      const i = this.notchHz.findIndex((f) => covered(hz, [f]));
+      if (i >= 0) { const f = this.notches[i]; f.gain.setTargetAtTime(Math.max(-36, f.gain.value - 6), this.ctx.currentTime, 0.01); }
+    }
+    // several in a row = the room is ringing: duck for a moment
+    let ducked = false;
+    if (this.howlTimes.length >= 3) {
+      const t = this.ctx.currentTime;
+      this.duck.gain.cancelScheduledValues(t);
+      this.duck.gain.setTargetAtTime(0.35, t, 0.01);
+      this.duck.gain.setTargetAtTime(1, t + 1.6, 0.6);
+      ducked = true; this.howlTimes = [];
+    }
+    this.emit('squeal', { hz, ducked, count: this.notchHz.filter(Boolean).length });
+  }
+  clearNotches() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.notches.forEach((f) => { f.gain.cancelScheduledValues(t); f.gain.setTargetAtTime(0, t, 0.05); });
+    this.notchHz = []; this.notchAt = 0;
+    this.emit('squeal', { cleared: true, count: 0 });
+  }
+
+  /** Current level of the processed mic (before the talk gate), 0..1 and dBFS. */
+  level() {
+    if (!this.ctx || !this.src) return { rms: 0, peak: 0, db: -100 };
+    this.meter.getFloatTimeDomainData(this.buf);
+    let sum = 0, peak = 0;
+    for (let i = 0; i < this.buf.length; i++) { const v = this.buf[i]; sum += v * v; const a = v < 0 ? -v : v; if (a > peak) peak = a; }
+    const rms = Math.sqrt(sum / this.buf.length);
+    return { rms, peak, db: rms > 0 ? 20 * Math.log10(rms) : -100 };
+  }
+
+  latency() {
+    if (!this.ctx) return null;
+    const base = this.ctx.baseLatency || 0, out = this.ctx.outputLatency || 0;
+    const fx = this.effect ? (this.effect.latencyMs || 0) / 1000 : 0;
+    return { base, out, fx, total: base + out + fx + 0.006 };
+  }
+
+  /* ---------- sounds ---------- */
+  async sound(id) {
+    const ctx = this.ensureContext();
+    if (ctx.state !== 'running') { try { await ctx.resume(); } catch {} }
+    return playSound(ctx, this.sfxBus, id);
+  }
+
+  /* ---------- tap recorder (ScriptProcessor: old but everywhere) ---------- */
+  tap(sourceNode, channels, onFrame) {
+    const ctx = this.ctx;
+    const sp = ctx.createScriptProcessor(2048, channels, 1);
+    const sink = ctx.createGain(); sink.gain.value = 0;
+    sourceNode.connect(sp); sp.connect(sink); sink.connect(ctx.destination);
+    sp.onaudioprocess = (e) => {
+      const ch = [];
+      for (let c = 0; c < channels; c++) ch.push(new Float32Array(e.inputBuffer.getChannelData(c)));
+      onFrame(ch);
+    };
+    return () => { sp.onaudioprocess = null; try { sourceNode.disconnect(sp); } catch {} try { sp.disconnect(); sink.disconnect(); } catch {} };
+  }
+
+  /** Record `secs` of your processed voice with the speaker silent. Resolves an AudioBuffer. */
+  recordTest(secs, onProgress) {
+    if (!this.live) return Promise.reject(new Error('not live'));
+    const ctx = this.ctx, want = Math.round(secs * ctx.sampleRate), parts = [];
+    let got = 0;
+    const wasTalking = this.talking;
+    this.setTalk(false);
+    return new Promise((resolve) => {
+      const untap = this.tap(this.leveler, 1, ([d]) => {
+        parts.push(d); got += d.length;
+        onProgress && onProgress(Math.min(1, got / want), d);
+        if (got >= want) finish();
+      });
+      const finish = () => {
+        untap();
+        this.setTalk(wasTalking && this.s.mode !== 'hold');
+        const buf = ctx.createBuffer(1, Math.min(got, want), ctx.sampleRate);
+        const out = buf.getChannelData(0);
+        let o = 0;
+        for (const p of parts) { const n = Math.min(p.length, out.length - o); if (n <= 0) break; out.set(p.subarray(0, n), o); o += n; }
+        resolve(buf);
+      };
+      this.cancelRec = () => { got = want; finish(); };
+    });
+  }
+  playBuffer(buf, onEnd) {
+    const ctx = this.ensureContext();
+    const s = ctx.createBufferSource(); s.buffer = buf; s.connect(this.sfxBus);
+    s.onended = () => { try { s.disconnect(); } catch {} onEnd && onEnd(); };
+    s.start();
+    return () => { try { s.stop(); } catch {} };
+  }
+
+  /** Plays short clicks through the speaker and listens for them with the mic.
+   *  Resolves the round-trip delay in ms (what you hear lagging behind you). */
+  async measureDelay() {
+    if (!this.live) throw new Error('not live');
+    const ctx = this.ctx, track = this.stream.getAudioTracks()[0];
+    const wasTalking = this.talking;
+    this.setTalk(false);
+    // processing would eat the clicks: switch it off for the test if the browser allows
+    const restore = { echoCancellation: !!this.s.aec, noiseSuppression: !!this.s.ns, autoGainControl: !!this.s.agc };
+    const anyOn = restore.echoCancellation || restore.noiseSuppression || restore.autoGainControl;
+    if (anyOn && track.applyConstraints) { try { await track.applyConstraints({ echoCancellation: false, noiseSuppression: false, autoGainControl: false }); } catch {} }
+
+    const merger = ctx.createChannelMerger(2);
+    const ref = ctx.createGain();
+    this.src.connect(merger, 0, 0);
+    ref.connect(merger, 0, 1);
+    ref.connect(this.sfxBus);
+
+    const N = 5, gap = 0.55, start = ctx.currentTime + 0.45;
+    const click = clickBuffer(ctx);
+    for (let i = 0; i < N; i++) { const b = ctx.createBufferSource(); b.buffer = click; b.connect(ref); b.start(start + i * gap); }
+    const total = 0.45 + N * gap + 0.9;
+    const mic = [], rf = [];
+    const untap = this.tap(merger, 2, ([m, r]) => { mic.push(m); rf.push(r); });
+    await new Promise((r) => setTimeout(r, total * 1000));
+    untap();
+    try { this.src.disconnect(merger); } catch {}
+    try { ref.disconnect(); merger.disconnect(); } catch {}
+    if (anyOn && track.applyConstraints) { try { await track.applyConstraints(restore); } catch {} }
+    this.setTalk(wasTalking && this.s.mode !== 'hold');
+    return detectDelays(join(mic), join(rf), ctx.sampleRate, N);
+  }
+}
+
+/* ---------- helpers ---------- */
+function softClipCurve() {
+  // linear up to ~-6 dBFS, then a smooth tanh shoulder that never exceeds 1
+  const n = 2048, c = new Float32Array(n), knee = 0.5;
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1, a = Math.abs(x);
+    const y = a <= knee ? a : knee + (1 - knee) * Math.tanh((a - knee) / (1 - knee));
+    c[i] = Math.sign(x) * y * 0.98;
+  }
+  return c;
+}
+function clickBuffer(ctx) {
+  const len = Math.round(ctx.sampleRate * 0.012), b = ctx.createBuffer(1, len, ctx.sampleRate), d = b.getChannelData(0);
+  // a short rising chirp with a smooth window: sharp onset, easy to find, pleasant enough
+  for (let i = 0; i < len; i++) {
+    const t = i / ctx.sampleRate, w = Math.sin(Math.PI * i / len);
+    d[i] = 0.9 * w * Math.sin(2 * Math.PI * (1500 * t + 0.5 * 250000 * t * t));
+  }
+  return b;
+}
+function join(parts) {
+  const n = parts.reduce((s, p) => s + p.length, 0), out = new Float32Array(n);
+  let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
