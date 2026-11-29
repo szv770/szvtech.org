@@ -1,8 +1,8 @@
 /* /mic — UI controller. The audio lives in engine.js; effects in fx.js;
    sound buttons in sfx.js; squeal + delay maths in howl.js (unit-tested). */
 
-import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid } from '/mic/engine.js?v=546ea5d82e';
-import { EFFECTS } from '/mic/fx.js?v=ab8c44920b';
+import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid, renderPad } from '/mic/engine.js?v=be6c4aca7c';
+import { EFFECTS } from '/mic/fx.js?v=05e8e54169';
 import { SOUNDS, TEST_ID } from '/mic/sfx.js?v=eb62d9ca90';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -14,7 +14,7 @@ const KEY = 'szv-mic';
 const DEF = {
   mode: 'on', boost: 9, eq: [0, 0, 0, 0, 0], eqPreset: 'flat', effect: 'none',
   ns: false, aec: false, agc: false, lowCut: true, leveler: true, guard: true, wake: true,
-  input: '', output: '', lastDelay: 0, echo: 'normal',
+  input: '', output: '', lastDelay: 0, echo: 'normal', pitch: 0,
 };
 let S = { ...DEF };
 try { const j = JSON.parse(localStorage.getItem(KEY) || 'null'); if (j && typeof j === 'object') S = { ...DEF, ...j }; } catch {}
@@ -199,6 +199,14 @@ engine.addEventListener('effect', (e) => {
   showLatency();
 });
 
+/* ---------- pitch slider (on top of any voice) ---------- */
+const pitchEl = $('#pitch'), pitchOut = $('#pitchOut');
+const fmtSemi = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v);
+function setPitch(v) { S.pitch = Math.max(-12, Math.min(12, Math.round(+v || 0))); pitchEl.value = S.pitch; pitchOut.textContent = fmtSemi(S.pitch); slider(pitchEl); engine.set({ pitch: S.pitch }); }
+pitchEl.addEventListener('input', () => setPitch(pitchEl.value));
+pitchEl.addEventListener('change', save);
+$('#pitchReset').addEventListener('click', () => { setPitch(0); save(); });
+
 /* ---------- sound buttons ---------- */
 const A = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 const PAD_ICONS = {
@@ -216,22 +224,144 @@ const PAD_ICONS = {
 };
 const PAD_DEF = `<svg ${A}><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
 const pads = $('#pads');
-const padList = SOUNDS.filter((s) => s.id !== TEST_ID);
-pads.innerHTML = padList.map((s) => `<button type="button" class="pad" data-id="${esc(s.id)}">${PAD_ICONS[s.id] || PAD_DEF}<b>${esc(s.name)}</b><i></i></button>`).join('');
-pads.addEventListener('click', async (e) => {
-  const b = e.target.closest('.pad'); if (!b) return;
+PAD_ICONS.tabelclat = `<svg ${A}><circle cx="12" cy="12" r="8.5"/><path d="M8 9.2l2.4 1.1M16 9.2l-2.4 1.1M8.6 16.2c1.9-1.6 4.9-1.6 6.8 0"/></svg>`;
+const PAD_MAKE = `<svg ${A}><path d="M12 5v14M5 12h14"/></svg>`;
+/* recorded clips shipped with the site (see mic/sounds/CREDITS.md) */
+const FILE_PADS = [{ id: 'tabelclat', name: 'Tabelclat', url: '/mic/sounds/tabelclat.mp3' }];
+
+/* your own buttons live in IndexedDB on this device only */
+const DB = (() => {
+  let p = null;
+  const open = () => p || (p = new Promise((res, rej) => {
+    try {
+      const r = indexedDB.open('szv-mic', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('pads', { keyPath: 'id' });
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    } catch (e) { rej(e); }
+  }));
+  const tx = async (mode, fn) => { const db = await open(); return new Promise((res, rej) => { const t = db.transaction('pads', mode); const st = t.objectStore('pads'); const out = fn(st); t.oncomplete = () => res(out && out.result !== undefined ? out.result : out); t.onerror = () => rej(t.error); }); };
+  return {
+    all: () => tx('readonly', (st) => st.getAll()).catch(() => []),
+    put: (v) => tx('readwrite', (st) => st.put(v)),
+    del: (id) => tx('readwrite', (st) => st.delete(id)),
+  };
+})();
+let mine = [];
+
+function padHtml(id, name, icon, kind) {
+  return `<button type="button" class="pad${kind === 'mine' ? ' is-mine' : ''}${kind === 'make' ? ' pad--make' : ''}" data-id="${esc(id)}" data-kind="${kind}">${icon}<b>${esc(name)}</b><i></i></button>`;
+}
+async function renderPads() {
+  try { mine = (await DB.all()).sort((a, b) => a.created - b.created); } catch { mine = []; }
+  pads.innerHTML = SOUNDS.filter((s) => s.id !== TEST_ID).map((s) => padHtml(s.id, s.name, PAD_ICONS[s.id] || PAD_DEF, 'synth')).join('')
+    + FILE_PADS.map((f) => padHtml(f.id, f.name, PAD_ICONS[f.id] || PAD_DEF, 'file')).join('')
+    + mine.map((m) => padHtml(m.id, m.name, PAD_DEF, 'mine')).join('')
+    + padHtml('make', 'Make your own', PAD_MAKE, 'make');
+}
+renderPads();
+
+function progress(b, d) {
+  const bar = $('i', b);
+  b.classList.add('is-on');
+  bar.style.transition = 'none'; bar.style.transform = 'scaleX(0)';
+  void bar.offsetWidth;
+  bar.style.transition = `transform ${d}s linear`; bar.style.transform = 'scaleX(1)';
+  clearTimeout(b._t);
+  b._t = setTimeout(() => { b.classList.remove('is-on'); bar.style.transition = 'transform .3s'; bar.style.transform = 'scaleX(0)'; }, d * 1000);
+}
+function bufferFrom(pcm, sr) {
+  const ctx = engine.ensureContext(), buf = ctx.createBuffer(1, pcm.length, sr); buf.getChannelData(0).set(pcm); return buf;
+}
+async function playPad(b) {
+  const kind = b.dataset.kind, id = b.dataset.id;
+  if (kind === 'make') return openMaker();
   buzz(10);
   try {
-    const h = await engine.sound(b.dataset.id);
-    const bar = $('i', b), d = (h && h.duration) || 1;
-    b.classList.add('is-on');
-    bar.style.transition = 'none'; bar.style.transform = 'scaleX(0)';
-    void bar.offsetWidth;
-    bar.style.transition = `transform ${d}s linear`; bar.style.transform = 'scaleX(1)';
-    clearTimeout(b._t);
-    b._t = setTimeout(() => { b.classList.remove('is-on'); bar.style.transition = 'transform .3s'; bar.style.transform = 'scaleX(0)'; }, d * 1000);
-  } catch (err) { console.warn(err); toast('Couldn’t play that sound.'); }
+    let h;
+    if (kind === 'synth') h = await engine.sound(id);
+    else if (kind === 'file') { b.classList.add('is-loading'); h = await engine.playFile(FILE_PADS.find((f) => f.id === id).url); b.classList.remove('is-loading'); }
+    else {
+      const m = mine.find((x) => x.id === id); if (!m) return;
+      await engine.resume(); const buf = bufferFrom(m.pcm, m.sr); engine.playBuffer(buf); h = { duration: buf.duration };
+    }
+    progress(b, (h && h.duration) || 1);
+  } catch (err) { console.warn(err); b.classList.remove('is-loading'); toast('Couldn’t play that sound.'); }
+}
+// tap plays; long-press on one of yours offers delete (finger may wobble ~10px)
+let press = null;
+// Android/Chrome turn a ~0.5 s hold into their own long-press (contextmenu) and cancel the pointer,
+// so treat that as our long-press too
+pads.addEventListener('contextmenu', (e) => {
+  const b = e.target.closest('.pad'); if (!b) return;
+  e.preventDefault();
+  if (b.dataset.kind === 'mine') { if (press) { clearTimeout(press.t); press.long = true; } if (!delId) { buzz(20); askDelete(b.dataset.id); } }
 });
+pads.addEventListener('pointerdown', (e) => {
+  const b = e.target.closest('.pad'); if (!b || e.button > 0) return;
+  press = { b, x: e.clientX, y: e.clientY, long: false, t: 0 };
+  if (b.dataset.kind === 'mine') press.t = setTimeout(() => { if (press && press.b === b) { press.long = true; buzz(20); if (!delId) askDelete(b.dataset.id); } }, 450);
+});
+pads.addEventListener('pointermove', (e) => { if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) { clearTimeout(press.t); press = null; } });
+const endPress = (e, fire) => { if (!press) return; if (!fire && press.long) { press = null; return; } clearTimeout(press.t); const p = press; press = null; if (fire && !p.long) playPad(p.b); };
+pads.addEventListener('pointerup', (e) => endPress(e, true));
+pads.addEventListener('pointercancel', (e) => endPress(e, false));
+pads.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('.pad')) { e.preventDefault(); playPad(e.target.closest('.pad')); } });
+
+/* ---------- make a sound button ---------- */
+const makeSheet = $('#makeSheet'), mkRec = $('#mkRec'), mkRecLabel = $('#mkRecLabel'), mkWave = $('#mkWave'), mkStep2 = $('#mkStep2');
+const mkFx = $('#mkFx'), mkAngry = $('#mkAngry'), mkPitch = $('#mkPitch'), mkPitchOut = $('#mkPitchOut'), mkName = $('#mkName');
+const MK = { raw: null, sr: 48000, effect: 'selecta', angry: true, pitch: 0, recording: false, mutedBefore: false };
+mkFx.innerHTML = EFFECTS.map((f) => `<button type="button" role="radio" class="fx" data-id="${esc(f.id)}" aria-checked="${f.id === MK.effect}"><b>${esc(f.name)}</b></button>`).join('');
+mkFx.addEventListener('click', (e) => { const b = e.target.closest('.fx'); if (!b) return; MK.effect = b.dataset.id; mkFx.querySelectorAll('.fx').forEach((x) => x.setAttribute('aria-checked', String(x === b))); });
+mkAngry.addEventListener('click', () => { MK.angry = !MK.angry; mkAngry.setAttribute('aria-checked', String(MK.angry)); });
+mkPitch.addEventListener('input', () => { MK.pitch = +mkPitch.value; mkPitchOut.textContent = fmtSemi(MK.pitch); slider(mkPitch); });
+slider(mkPitch);
+async function openMaker() {
+  if (!st.open) { await start(); if (!st.open) return; }
+  MK.mutedBefore = st.muted; st.muted = true; MK.active = true; sync();          // speaker quiet while you make it
+  MK.raw = null; mkStep2.hidden = true; mkRecLabel.textContent = 'Tap to record'; mkRec.classList.remove('is-on');
+  mkName.value = '';
+  const g = mkWave.getContext('2d'); g.clearRect(0, 0, mkWave.width, mkWave.height);
+  openSheet(makeSheet);
+}
+function closeMakerCleanup() { if (!MK.active) return; MK.active = false; if (MK.recording && engine.stopRaw) engine.stopRaw(); if (st.open) { st.muted = MK.mutedBefore; sync(); } }
+mkRec.addEventListener('click', async () => {
+  if (MK.recording) { engine.stopRaw && engine.stopRaw(); return; }
+  MK.recording = true; mkRec.classList.add('is-on'); buzz(12);
+  const SECS = 4, live = new Float32Array(Math.round(SECS * engine.ctx.sampleRate)); let at = 0;
+  try {
+    MK.raw = await engine.recordRaw(SECS, (p, chunk) => {
+      const n = Math.min(chunk.length, live.length - at); if (n > 0) { live.set(chunk.subarray(0, n), at); at += n; }
+      mkRecLabel.textContent = `Recording… ${Math.max(0, Math.ceil(SECS * (1 - p)))}s · tap to stop`;
+      drawWaveTo(mkWave, live.subarray(0, Math.max(1, at)));
+    });
+    MK.sr = engine.ctx.sampleRate;
+    drawWaveTo(mkWave, MK.raw);
+    mkStep2.hidden = false; mkRecLabel.textContent = 'Record again';
+  } catch (e) { console.warn(e); toast('Couldn’t record.'); }
+  MK.recording = false; mkRec.classList.remove('is-on');
+});
+async function renderMine() { return renderPad(MK.raw, MK.sr, { effect: MK.effect, angry: MK.angry, pitch: MK.pitch }); }
+$('#mkPreview').addEventListener('click', async () => {
+  if (!MK.raw) return;
+  try { const pcm = await renderMine(); await engine.resume(); engine.playBuffer(bufferFrom(pcm, MK.sr)); }
+  catch (e) { console.warn(e); toast('Couldn’t make the preview.'); }
+});
+$('#mkSave').addEventListener('click', async () => {
+  if (!MK.raw) return;
+  const name = (mkName.value.trim() || `My sound ${mine.length + 1}`).slice(0, 16);
+  try {
+    const pcm = await renderMine();
+    await DB.put({ id: 'm' + Date.now().toString(36), name, sr: MK.sr, pcm, created: Date.now() });
+    await renderPads();
+    closeSheet();
+    toast(`“${name}” is on your sound buttons`);
+  } catch (e) { console.warn(e); toast('Couldn’t save it (storage blocked?)'); }
+});
+let delId = null, delSheetClose = null;
+function askDelete(id) { const m = mine.find((x) => x.id === id); if (!m) return; delId = id; $('#delName').textContent = m.name; openSheet($('#delSheet')); }
+delSheetClose = () => { delId = null; };
+$('#delYes').addEventListener('click', async () => { if (!delId) return; try { await DB.del(delId); } catch {} delId = null; await renderPads(); closeSheet(); toast('Deleted'); });
 
 /* ---------- equalizer ---------- */
 const eqBox = $('#eq'), eqPresets = $('#eqPresets');
@@ -382,8 +512,9 @@ testDelay.addEventListener('click', async () => {
 
 const recBox = $('#rec'), recWave = $('#recWave'), recText = $('#recText'), recAgain = $('#recAgain');
 let lastRec = null;
-function drawWave(buf, upto = 1) {
-  const c = recWave, dpr = Math.min(2, devicePixelRatio || 1), w = c.clientWidth, h = c.clientHeight;
+function drawWave(buf, upto = 1) { drawWaveTo(recWave, buf, upto); }
+function drawWaveTo(c, buf, upto = 1) {
+  const dpr = Math.min(2, devicePixelRatio || 1), w = c.clientWidth, h = c.clientHeight;
   if (c.width !== Math.round(w * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
   const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
   const data = buf.getChannelData ? buf.getChannelData(0) : buf;
@@ -552,15 +683,17 @@ function paintMeter(v, pk) {
 
 /* ---------- sheets (how-to + speaker) ---------- */
 const sheet = $('#sheet'), back = $('#sheetBack');
-let lastFocus = null, openEl = null;
+let lastFocus = null, openEl = null, openedAt = 0;
 function openSheet(el = sheet) {
   if (openEl) closeSheet(true);
-  lastFocus = document.activeElement; openEl = el;
+  lastFocus = document.activeElement; openEl = el; openedAt = performance.now();
   el.hidden = back.hidden = false;
   requestAnimationFrame(() => { el.classList.add('is-open'); back.classList.add('is-open'); el.focus(); });
 }
 function closeSheet(instant) {
   const el = openEl; if (!el) return;
+  if (el === makeSheet) closeMakerCleanup();
+  if (el.id === 'delSheet' && delSheetClose) setTimeout(delSheetClose, 50);
   openEl = null;
   el.classList.remove('is-open'); back.classList.remove('is-open');
   if (instant === true) { el.hidden = true; return; }
@@ -570,7 +703,8 @@ function closeSheet(instant) {
 $('#guideBtn').addEventListener('click', () => openSheet(sheet));
 $('#sheetClose').addEventListener('click', closeSheet);
 document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', closeSheet));
-back.addEventListener('click', closeSheet);
+// ignore the 'ghost' tap that follows lifting the finger after a long-press opened a sheet
+back.addEventListener('click', () => { if (performance.now() - openedAt > 450) closeSheet(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && openEl) closeSheet(); });
 
 /* ---------- speaker picker ---------- */
@@ -671,7 +805,7 @@ $('#resetAll').addEventListener('click', async () => {
 /* ---------- boot ---------- */
 function init() {
   boost.value = S.boost; setBoost(S.boost);
-  setFx(S.effect); setEcho(S.echo); paintEq(); engine.set({ eq: [...S.eq] }); paintToggles(); paintGuard(); setMode(S.mode); showLatency();
+  setFx(S.effect); setPitch(S.pitch); setEcho(S.echo); paintEq(); engine.set({ eq: [...S.eq] }); paintToggles(); paintGuard(); setMode(S.mode); showLatency();
 }
 document.querySelectorAll('.card').forEach((c, i) => c.style.setProperty('--i', i));
 init();
