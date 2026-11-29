@@ -10,7 +10,7 @@
    the device offers ("interactive"); the browser + Bluetooth add the rest.  */
 
 import { HowlTracker, covered, detectDelays } from '/mic/howl.js?v=571eaa1d3e';
-import { createEffect } from '/mic/fx.js?v=3452970d16';
+import { createEffect } from '/mic/fx.js?v=ab8c44920b';
 import { EchoGuard } from '/mic/echo.js?v=07107f0b7c';
 import { playSound } from '/mic/sfx.js?v=eb62d9ca90';
 

@@ -30,6 +30,7 @@ export const EFFECTS = [
   { id: 'kid',        name: 'Little kid',  group: 'Silly',     hint: 'Small and bright' },
   { id: 'oldman',     name: 'Old man',     group: 'Silly',     hint: 'Shaky and thin' },
   { id: 'duck',       name: 'Duck',        group: 'Silly',     hint: 'Quack quack' },
+  { id: 'selecta',    name: 'Selecta',     group: 'Vibes',     hint: 'Run the dance' },
   { id: 'soundsystem', name: 'Sound System', group: 'Vibes',    hint: 'Dancehall MC' },
 ];
 
@@ -214,6 +215,22 @@ function pitched(b, semis, chain, trim) {
   const out = b.gain(1);
   b.chain(ps.output, ...chain, b.gain(trim), limiter(b), out);
   return { input: ps.input, output: out, latencyMs: ps.latencyMs };
+}
+
+// Asymmetric "vocal fry" grit for Selecta. Three parts:
+//  - a soft dead zone (x^3 / (x^2 + t^2)) keeps low-level mic noise out of the
+//    rasp, so it gates itself in silence and adds crossover-style crackle;
+//  - a bias before tanh makes the two halves clip at different levels, which
+//    adds even harmonics (tube-like) on top of the odd ones;
+//  - minus f(0), so digital silence stays exactly silent.
+function raspCurve(ctx) {
+  return cached(ctx, 'rasp', () => {
+    const n = 4097, c = new Float32Array(n), t = RASP.gate, k = 2.6, bias = 0.3;
+    const f = (x) => Math.tanh(k * (x * x * x / (x * x + t * t) + bias)) - Math.tanh(k * bias);
+    const norm = Math.max(Math.abs(f(1)), Math.abs(f(-1)));
+    for (let i = 0; i < n; i++) { const x = (i / (n - 1)) * 2 - 1; c[i] = f(x) / norm; }
+    return c;
+  });
 }
 
 // ---- the effects ------------------------------------------------------------
@@ -419,6 +436,36 @@ const BUILD = {
     ], TRIM.duck);
   },
   // ---- Vibes ----
+  // Selecta: a dancehall deejay on a big sound-system mic. Deep (-4 semitones,
+  // still natural), chesty, forward and very raspy, but completely dry: no
+  // echo or reverb, so the words (and the accent) stay clear.
+  selecta(b) {
+    const { ctx } = b;
+    const ps = pitchShifter(b, -4);
+    const rumble = b.biquad('highpass', 75, 0.707);
+    const body = b.biquad('lowshelf', 140, 0.707, 5);
+    const chest = b.biquad('peaking', 240, 1.2, 3);
+    const mud = b.biquad('peaking', 520, 1.1, -3);
+    const bite = b.biquad('peaking', 2600, 0.9, 4);
+    const top = b.biquad('lowpass', 9000, 0.707);
+    const sum = b.gain(1);
+    b.chain(ps.output, rumble, body, chest, mud, bite, top, sum);
+    // rasp: band-passed copy driven hard through the asymmetric shaper, under
+    // the clean voice. No noise source, so it is silent when you are.
+    const rHp = b.biquad('highpass', 600, 0.707), rLp = b.biquad('lowpass', 4000, 0.707);
+    const rDrive = b.gain(RASP.drive), rClip = shaper(b, raspCurve(ctx), '4x');
+    const rDc = b.biquad('highpass', 350, 0.707), rFizz = b.biquad('lowpass', 5000, 0.707);
+    const rMix = b.gain(RASP.mix);
+    b.chain(mud, rHp, rLp, rDrive, rClip, rDc, rFizz, rMix, sum);
+    // hot mic channel: fast, punchy compression
+    const comp = b.keep(ctx.createDynamicsCompressor());
+    comp.threshold.value = -20; comp.knee.value = 6; comp.ratio.value = 4;
+    comp.attack.value = 0.003; comp.release.value = 0.12;
+    const trim = b.gain(TRIM.selecta), lim = limiter(b), out = b.gain(1);
+    b.chain(sum, comp, trim, lim, out);
+    // pitch shifter + DynamicsCompressor look-ahead (~6 ms in Chromium)
+    return { input: ps.input, output: out, latencyMs: ps.latencyMs + 6 };
+  },
   // An MC on a big reggae sound system: warm deep low end, a little presence,
   // punchy compression, gentle tube-ish warmth and a light dub echo.
   soundsystem(b) {
@@ -451,8 +498,11 @@ const BUILD = {
 // Output trims that match each new voice's loudness to Natural (measured).
 const TRIM = {
   monster: 0.75, alien: 1.32, ghost: 1.6, darklord: 0.48, cyborg: 0.85, spaceradio: 0.39,
-  helium: 1.22, kid: 1.1, oldman: 1.4, duck: 1.55, soundsystem: 0.58,
+  helium: 1.22, kid: 1.1, oldman: 1.4, duck: 1.55, soundsystem: 0.58, selecta: 0.92,
 };
+
+// Selecta rasp branch: drive into the shaper, and its level under the clean voice.
+const RASP = { drive: 10, mix: 0.3, gate: 0.05 };
 
 export function createEffect(ctx, id) {
   const b = builder(ctx);
