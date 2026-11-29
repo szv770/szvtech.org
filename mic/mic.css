@@ -253,6 +253,10 @@ select option { background: #14121f; color: var(--ink); }
 .tog[aria-checked="true"] .sw { background: linear-gradient(90deg, var(--a1), var(--a3)); border-color: transparent; }
 .tog[aria-checked="true"] .sw::after { transform: translateX(18px); }
 .reset-all { margin-top: 6px; }
+.tog.is-armed { background: rgba(250, 204, 21, .06); border-radius: 14px; padding-left: 12px; padding-right: 12px; margin: 0 -12px; width: calc(100% + 24px); }
+.tog small b { display: inline; font-size: inherit; color: #fef3c7; }
+.tog.is-armed small { color: #fde68a; }
+.warn-inline { color: #facc15; }
 
 /* ---------- sheet ---------- */
 .sheet-back { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .55); opacity: 0; transition: opacity .35s var(--ease); }

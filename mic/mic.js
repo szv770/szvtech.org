@@ -1,9 +1,9 @@
 /* /mic — UI controller. The audio lives in engine.js; effects in fx.js;
    sound buttons in sfx.js; squeal + delay maths in howl.js (unit-tested). */
 
-import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid } from '/mic/engine.js?v=9bd3d4eea3';
-import { EFFECTS } from '/mic/fx.js?v=e521fc5053';
-import { SOUNDS, TEST_ID } from '/mic/sfx.js?v=bd6931399e';
+import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid } from '/mic/engine.js?v=73f88f7504';
+import { EFFECTS } from '/mic/fx.js?v=3452970d16';
+import { SOUNDS, TEST_ID } from '/mic/sfx.js?v=eb62d9ca90';
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -23,8 +23,9 @@ if (!['off', 'normal', 'strong'].includes(S.echo)) S.echo = 'normal';
 // Android: a remembered call-style output ("Speakerphone") kept forcing itself on every visit
 // and hid the Bluetooth speaker. Never remember it there.
 const ANDROID = isAndroid();
-if (ANDROID && S.output) { S.output = ''; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(ANDROID ? { ...S, output: '' } : S)); } catch {} };
+// Same for phone echo cancel: on Android it forces call mode (sound to the phone speaker) on every Go live.
+if (ANDROID && (S.output || S.aec)) { S.output = ''; S.aec = false; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(ANDROID ? { ...S, output: '', aec: false } : S)); } catch {} };
 
 const engine = new MicEngine(S);
 const st = { open: false, muted: false, held: false, starting: false };
@@ -209,6 +210,9 @@ const PAD_ICONS = {
   tada: `<svg ${A}><path d="m12 3.5 2.4 5 5.4.7-4 3.8 1 5.4L12 15.8l-4.8 2.6 1-5.4-4-3.8 5.4-.7z"/></svg>`,
   buzzer: `<svg ${A}><circle cx="12" cy="12" r="8.5"/><path d="m9 9 6 6M15 9l-6 6"/></svg>`,
   ding: `<svg ${A}><circle cx="12" cy="12" r="8.5"/><path d="m8.2 12.3 2.6 2.6 5-5.6"/></svg>`,
+  dubsiren: `<svg ${A}><path d="M6 18v-6a6 6 0 0 1 12 0v6M4 18h16M12 3v2M4.5 6l1.4 1.4M19.5 6l-1.4 1.4"/></svg>`,
+  rewind: `<svg ${A}><path d="M11 7 5 12l6 5zM19 7l-6 5 6 5z"/></svg>`,
+  bighorn: `<svg ${A}><path d="M3.5 10v4h3l9 5V5l-9 5zM18 8.5l2-1.5M18.5 12h2.5M18 15.5l2 1.5"/></svg>`,
 };
 const PAD_DEF = `<svg ${A}><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
 const pads = $('#pads');
@@ -273,11 +277,33 @@ const paintToggles = () => togBox.querySelectorAll('.tog').forEach((b) => b.setA
 togBox.addEventListener('click', async (e) => {
   const b = e.target.closest('.tog'); if (!b) return;
   const t = TOGGLES.find((x) => x.k === b.dataset.k);
+  // Android + phone echo cancel: warn first (it moves sound off Bluetooth), second tap turns it on
+  if (ANDROID && t.k === 'aec' && !S.aec && !b.classList.contains('is-armed')) {
+    b.classList.add('is-armed');
+    const small = $('small', b), tip = small.textContent;
+    small.innerHTML = '<b class="warn-inline">Heads up:</b> on Android this switches to phone-call mode and <b>moves the sound to your phone&rsquo;s speaker</b>. Tap again to turn it on anyway. Turning it off brings Bluetooth back.';
+    clearTimeout(b._arm);
+    b._arm = setTimeout(() => { b.classList.remove('is-armed'); small.textContent = tip; }, 6000);
+    buzz(12);
+    return;
+  }
+  if (b.classList.contains('is-armed')) { clearTimeout(b._arm); b.classList.remove('is-armed'); $('small', b).textContent = t.tip; }
   S[t.k] = !S[t.k]; save(); paintToggles(); buzz(6);
   if (t.k === 'guard') paintGuard();
   if (t.k === 'wake') wake();
   if (t.reopen) {
-    if (st.open) { try { await engine.reopen({ [t.k]: S[t.k] }); toast(`${t.name} ${S[t.k] ? 'on' : 'off'}`); } catch { toast('Couldn’t reopen the mic.'); stop(); } }
+    if (st.open) {
+      try {
+        await engine.reopen({ [t.k]: S[t.k] });
+        // Android: leaving call mode doesn't always hand the sound back to Bluetooth by itself.
+        // Rebuilding the audio engine does (same as "Bluetooth / connected speaker" in Playing on).
+        if (ANDROID && !S.aec) { await engine.rebuild(); S.output = ''; }
+        toast(ANDROID && t.k === 'aec'
+          ? (S.aec ? 'Phone echo cancel on. Sound moved to the phone speaker.' : 'Phone echo cancel off. Back to Bluetooth.')
+          : `${t.name} ${S[t.k] ? 'on' : 'off'}`, 3200);
+        paintSpeaker();
+      } catch { toast('Couldn’t reopen the mic.'); stop(); }
+    }
     else engine.set({ [t.k]: S[t.k] });
   } else engine.set({ [t.k]: S[t.k] });
 });
@@ -575,9 +601,10 @@ async function paintSpeaker() {
   }
   outCache = await engine.outputs();
   const cur = S.output && outCache.list.find((d) => d.id === S.output);
-  const label = cur ? (cur.label || 'Chosen speaker') : ANDROID ? 'Bluetooth / connected speaker' : (outCache.def || 'System default');
+  const callMode = ANDROID && S.aec && st.open;
+  const label = callMode ? 'Phone speaker (echo cancel on)' : cur ? (cur.label || 'Chosen speaker') : ANDROID ? 'Bluetooth / connected speaker' : (outCache.def || 'System default');
   spkName.textContent = label;
-  spkIcon.innerHTML = OUT_ICONS[!cur && ANDROID ? 'bt' : kindOf(label)];
+  spkIcon.innerHTML = OUT_ICONS[callMode ? 'phone' : !cur && ANDROID ? 'bt' : kindOf(label)];
 }
 function renderOutputs() {
   const mode = outputMode();
@@ -608,6 +635,7 @@ async function pickOutput(id, row) {
   if (row) row.classList.add('is-busy');
   try {
     // back to normal output: on Android (and if a plain reset fails) rebuild the audio from scratch
+    if (!id && ANDROID && S.aec) { S.aec = false; paintToggles(); await engine.reopen({ aec: false }); }
     if (!id && (ANDROID || S.output)) await engine.rebuild();
     else await engine.setOutput(id);
     S.output = id; save();
