@@ -21,6 +21,9 @@ const NO_STORE = {
   'X-Content-Type-Options': 'nosniff',
 };
 
+// which host answered (cosmetic; the clock only uses "t")
+const HOST = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers' ? 'cloudflare' : 'vercel';
+
 export default function handler(req, res) {
   for (const k in NO_STORE) res.setHeader(k, NO_STORE[k]);
   const method = req.method || 'GET';
@@ -40,7 +43,7 @@ export default function handler(req, res) {
     return;
   }
   const t = Date.now();
-  const json = `{"t":${t},"s":"vercel"}`;
+  const json = `{"t":${t},"s":"${HOST}"}`;
   res.statusCode = 200;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', Buffer.byteLength(json));

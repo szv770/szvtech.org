@@ -1,0 +1,23 @@
+// Cloudflare Workers config for szvtech.org (deployed automatically on every push to main).
+// worker/index.js runs first for every request: vercel.json headers + rewrites, /api/* functions,
+// then the static files in this folder. Files listed in .assetsignore are never uploaded.
+// Secrets (DATABASE_URL, the Notes/Links PIN) are set in the Cloudflare dashboard as *Secrets*,
+// never in this file.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "szvtech-org",
+  "main": "worker/index.js",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "404-page",
+    "html_handling": "auto-trailing-slash"
+  },
+  // keep any variables added in the dashboard instead of wiping them on deploy
+  "keep_vars": true,
+  // the site promises "nothing logged"
+  "observability": { "enabled": false }
+}

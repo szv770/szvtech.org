@@ -226,7 +226,7 @@ async function fetchDay(locationid, locationtype, t) {
   try {
     res = await fetch(url, {
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/rss+xml, application/xml, text/xml' },
-      redirect: 'error',
+      redirect: 'manual', // 'error' isn't supported on Cloudflare Workers; any 3xx fails the status check below
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (e) {
