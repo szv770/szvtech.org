@@ -14,7 +14,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600;700&family=Syne:wght@600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/mic/mic.css?v=71859bfd4f">
+<link rel="stylesheet" href="/mic/mic.css?v=4f2f0b691e">
 </head>
 <body>
 <div class="bg" aria-hidden="true"><i class="bg__glow"></i></div>
@@ -65,6 +65,12 @@
         <div class="meter" aria-hidden="true"><i class="meter__fill" id="meterFill"></i><i class="meter__peak" id="meterPeak"></i><span class="meter__clip mono" id="meterClip">LOUD</span></div>
       </div>
 
+      <button class="spk" id="spkBtn" type="button" aria-haspopup="dialog">
+        <span class="spk__icon" id="spkIcon" aria-hidden="true"></span>
+        <span class="spk__txt"><small class="mono">Playing on</small><b id="spkName">Your phone&rsquo;s speaker setting</b></span>
+        <span class="spk__chev" aria-hidden="true">&#x25BE;</span>
+      </button>
+
       <div class="readout mono" id="readout">
         <span id="latency" title="Delay added on this phone">Delay —</span>
         <span id="guardState">Squeal guard on</span>
@@ -111,10 +117,6 @@
           <select id="inputSel"><option value="">Phone default</option></select>
         </div>
         <p class="warn" id="inputWarn" hidden>That looks like the speaker&rsquo;s own mic. It can switch Bluetooth into &ldquo;phone call&rdquo; quality. Pick your phone&rsquo;s mic for the best sound.</p>
-        <div class="sel" id="outputRow" hidden>
-          <label for="outputSel">Speaker</label>
-          <select id="outputSel"><option value="">System default</option></select>
-        </div>
         <div class="toggles" id="toggles"></div>
         <button class="link mono reset-all" id="resetAll" type="button">Reset everything</button>
       </section>
@@ -148,16 +150,28 @@
       <li><b>Android &middot; Chrome / Samsung Internet / Edge:</b> works best. If you blocked the mic: tap the icon left of the address &rarr; Permissions &rarr; Microphone &rarr; Allow.</li>
       <li><b>iPhone &middot; Safari / Chrome:</b> works. If blocked: Settings &rarr; Apps &rarr; Safari &rarr; Microphone &rarr; Allow (or aA in the address bar &rarr; Website Settings). Keep the page open in front.</li>
       <li><b>Firefox:</b> works. If blocked: tap the lock icon in the address bar &rarr; clear the microphone block, then reload.</li>
-      <li><b>Computer:</b> works in Chrome, Edge, Firefox and Safari. Chrome and Edge also let you pick the speaker in Settings.</li>
+      <li><b>Computer:</b> works in Chrome, Edge, Firefox and Safari.</li>
+      <li><b>Choosing the speaker:</b> tap <em>Playing on</em>. Chrome and Edge (and Firefox on computers) list every connected speaker, including the phone&rsquo;s own. Where the browser can&rsquo;t choose (iPhone, some Android phones), the phone decides: Bluetooth connected = the speaker, Bluetooth off = the phone.</li>
     </ul>
     <p class="fine">Nothing is recorded or sent anywhere. Your voice goes from your mic straight to your speaker, on this device.</p>
+  </div>
+</section>
+
+<!-- ================= speaker sheet ================= -->
+<section class="sheet" id="spkSheet" role="dialog" aria-modal="true" aria-labelledby="spkTitle" hidden tabindex="-1">
+  <div class="grab" aria-hidden="true"></div>
+  <div class="sheet__head"><h2 id="spkTitle">Play on</h2><button class="chip icon" data-close type="button" aria-label="Close">&times;</button></div>
+  <div class="sheet__body">
+    <div class="outs" id="outs" role="radiogroup" aria-label="Speaker"></div>
+    <button class="tbtn outs__choose" id="spkChoose" type="button" hidden><b>Choose speaker&hellip;</b><span>Opens your browser&rsquo;s speaker list</span></button>
+    <div class="outs__note" id="spkNote"></div>
   </div>
 </section>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <noscript><p class="ns">The mic needs JavaScript.</p></noscript>
-<script type="module" src="/mic/mic.js?v=a2eee6c21f"></script>
+<script type="module" src="/mic/mic.js?v=78b8aad278"></script>
 <script type="module" src="/assets/chrome.js?v=68c7b7c9b1"></script>
 </body>
 </html>
