@@ -124,6 +124,19 @@ body.is-hold .orb__btn { touch-action: none; }
 #guardState.is-hit { color: #fde68a; }
 #guardState.is-hit::before { background: #facc15; box-shadow: 0 0 8px #facc15; }
 
+.echo { width: min(100%, 420px); margin-top: 12px; text-align: left; }
+.echo .vol__head { margin-bottom: 8px; }
+.echo .mode { width: 100%; }
+.echo__state { font-size: 11px; color: var(--faint); letter-spacing: .04em; transition: color .3s; }
+.echo__state.is-cut { color: #6ee7b7; }
+.mode--3 { grid-template-columns: repeat(3, 1fr); }
+.mode--3 .mode__pill { width: calc((100% - 8px) / 3); }
+.mode--3[data-v="normal"] .mode__pill { transform: translateX(100%); }
+.mode--3[data-v="strong"] .mode__pill { transform: translateX(200%); }
+.mode--3[data-v="off"] .mode__pill { transform: none; }
+.fxgroup { grid-column: 1 / -1; font: 600 10px 'JetBrains Mono', monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--faint); margin: 6px 2px -2px; }
+.fxgroup:first-child { margin-top: 0; }
+
 /* speaker button */
 .spk { display: flex; align-items: center; gap: 12px; width: min(100%, 420px); min-height: 56px; margin-top: 14px; padding: 8px 14px 8px 10px; border-radius: 18px; border: 1px solid var(--line); background: var(--glass); text-align: left; cursor: pointer; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); user-select: none; -webkit-touch-callout: none; transition: transform .25s var(--ease), border-color .3s; }
 .spk:active { transform: scale(.98); }
@@ -142,7 +155,7 @@ body.is-hold .orb__btn { touch-action: none; }
 .out__i { flex: none; width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: var(--dim); background: rgba(255, 255, 255, .05); }
 .out__t { flex: 1; min-width: 0; display: grid; }
 .out__t b { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.out__t small { font-size: 12.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.out__t small { font-size: 12.5px; color: var(--faint); line-height: 1.35; }
 .out__ck { flex: none; width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--line-2); }
 .out[aria-checked="true"] { border-color: color-mix(in srgb, var(--a2) 60%, transparent); background: color-mix(in srgb, var(--a1) 14%, transparent); }
 .out[aria-checked="true"] .out__i { color: var(--a2); background: color-mix(in srgb, var(--a2) 14%, transparent); }

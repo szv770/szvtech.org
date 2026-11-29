@@ -10,7 +10,8 @@
    the device offers ("interactive"); the browser + Bluetooth add the rest.  */
 
 import { HowlTracker, covered, detectDelays } from '/mic/howl.js?v=571eaa1d3e';
-import { createEffect } from '/mic/fx.js?v=311af16924';
+import { createEffect } from '/mic/fx.js?v=e521fc5053';
+import { EchoGuard } from '/mic/echo.js?v=07107f0b7c';
 import { playSound } from '/mic/sfx.js?v=bd6931399e';
 
 const AC = window.AudioContext || window.webkitAudioContext;
@@ -47,6 +48,8 @@ export const canPickOutput = () => outputMode() !== 'none';
 export const hasOutputChooser = () => !!(navigator.mediaDevices && navigator.mediaDevices.selectAudioOutput);
 export const isSecure = () => window.isSecureContext !== false;
 
+export const isAndroid = () => /Android/i.test(navigator.userAgent || '');
+
 export class MicEngine extends EventTarget {
   constructor(s) {
     super();
@@ -69,6 +72,7 @@ export class MicEngine extends EventTarget {
     const g = (v = 1) => { const n = ctx.createGain(); n.gain.value = v; return n; };
 
     this.trim = g(1);
+    this.echoGate = g(1);       // Echo killer turns the mic down when it only hears the speaker
     this.lowCut = ctx.createBiquadFilter(); this.lowCut.type = 'highpass'; this.lowCut.Q.value = 0.7;
     this.eq = EQ_BANDS.map((b) => {
       const f = ctx.createBiquadFilter(); f.type = b.type; f.frequency.value = b.hz;
@@ -89,9 +93,13 @@ export class MicEngine extends EventTarget {
     this.meter = ctx.createAnalyser(); this.meter.fftSize = 1024; this.meter.smoothingTimeConstant = 0;
     this.spec = ctx.createAnalyser(); this.spec.fftSize = 4096; this.spec.smoothingTimeConstant = 0;
     this.spec.minDecibels = -120; this.spec.maxDecibels = 0;
+    this.micAn = ctx.createAnalyser(); this.micAn.fftSize = 512; this.micAn.smoothingTimeConstant = 0;
+    this.outAn = ctx.createAnalyser(); this.outAn.fftSize = 512; this.outAn.smoothingTimeConstant = 0;
 
     // chain
-    let prev = this.trim;
+    this.trim.connect(this.micAn);                 // what the mic hears (before the echo killer)
+    this.trim.connect(this.echoGate);
+    let prev = this.echoGate;
     for (const n of [this.lowCut, ...this.eq, ...this.notches]) { prev.connect(n); prev = n; }
     prev.connect(this.fxIn);
     prev.connect(this.spec);                       // squeal watch: before the effect
@@ -105,7 +113,9 @@ export class MicEngine extends EventTarget {
     this.sfxBus.connect(this.clip);
     this.clip.connect(this.master);
     this.master.connect(ctx.destination);
+    this.master.connect(this.outAn);               // what goes to the speaker
 
+    this.ebufM = new Float32Array(this.micAn.fftSize); this.ebufO = new Float32Array(this.outAn.fftSize);
     this.buf = new Float32Array(this.meter.fftSize);
     this.fbuf = new Float32Array(this.spec.frequencyBinCount);
 
@@ -130,6 +140,7 @@ export class MicEngine extends EventTarget {
     }
     if (k('guard') && !s.guard) this.clearNotches();
     if (k('effect')) this.setEffect(s.effect || 'none');
+    if (k('echo')) this.echoMode(s.echo || 'off');
   }
 
   setEffect(id) {
@@ -187,6 +198,8 @@ export class MicEngine extends EventTarget {
     if (ctx.state !== 'running') { try { await ctx.resume(); } catch {} }
     this.attach(stream);
     if (this.s.output) this.setOutput(this.s.output).catch(() => {});
+    if (!this.echo) this.echoMode(this.s.echo || 'off');
+    if (this.s.lastDelay) this.echo.setDelayMs(this.s.lastDelay);   // known speaker: no learning wait
     this.loop();
     return this.info();
   }
@@ -234,7 +247,7 @@ export class MicEngine extends EventTarget {
   }
 
   stop() {
-    clearInterval(this.timer); this.timer = 0;
+    clearInterval(this.timer); this.timer = 0; clearInterval(this.etimer); this.etimer = 0;
     this.setTalk(false);
     if (this.src) { try { this.src.disconnect(); } catch {} this.src = null; }
     if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
@@ -303,10 +316,35 @@ export class MicEngine extends EventTarget {
     return { list, def };
   }
 
-  /* ---------- meters + squeal guard ---------- */
+  /* ---------- meters + squeal guard + echo killer ---------- */
   loop() {
-    clearInterval(this.timer);
+    clearInterval(this.timer); clearInterval(this.etimer);
     this.timer = setInterval(() => this.watch(), 40);
+    this.etimer = setInterval(() => this.echoTick(), 10);
+  }
+  echoMode(m) {
+    if (!this.echo) this.echo = new EchoGuard(m);
+    else this.echo.setMode(m);
+    if (m === 'off' && this.ctx) { const t = this.ctx.currentTime; this.echoGate.gain.cancelScheduledValues(t); this.echoGate.gain.setTargetAtTime(1, t, 0.02); }
+  }
+  echoTick() {
+    if (!this.live || !this.echo) return;
+    const rms = (an, b) => { an.getFloatTimeDomainData(b); let s = 0; for (let i = 0; i < b.length; i++) s += b[i] * b[i]; return Math.sqrt(s / b.length); };
+    const now = performance.now();
+    const r = this.echo.push(rms(this.micAn, this.ebufM), rms(this.outAn, this.ebufO), now);
+    if (this.echo.mode !== 'off') {
+      const g = this.echoGate.gain, t = this.ctx.currentTime;
+      if (Math.abs(g.value - r.gain) > 0.01 || this.lastEchoGain !== r.gain) {
+        g.cancelScheduledValues(t);
+        g.setTargetAtTime(r.gain, t, r.gain > g.value ? 0.003 : 0.025);   // open fast, close smooth
+        this.lastEchoGain = r.gain;
+      }
+    }
+    if (r.cut) this.lastCut = now;
+    if (!this.lastEchoEmit || now - this.lastEchoEmit > 400) {
+      this.lastEchoEmit = now;
+      this.emit('echo', { mode: this.echo.mode, delayMs: this.echo.delayMs, couplingDb: this.echo.couplingDb, cutting: now - (this.lastCut || 0) < 600 });
+    }
   }
   watch() {
     if (!this.live || !this.s.guard || !this.talking) { this.tracker.reset(); return; }
@@ -448,7 +486,31 @@ export class MicEngine extends EventTarget {
     try { ref.disconnect(); merger.disconnect(); } catch {}
     if (anyOn && track.applyConstraints) { try { await track.applyConstraints(restore); } catch {} }
     this.setTalk(wasTalking && this.s.mode !== 'hold');
-    return detectDelays(join(mic), join(rf), ctx.sampleRate, N);
+    const res = detectDelays(join(mic), join(rf), ctx.sampleRate, N);
+    if (res.ok && this.echo) this.echo.setDelayMs(res.ms);
+    return res;
+  }
+
+  /** Throw away the audio engine and build a fresh one (keeps the mic open). On Android this is
+   *  the only reliable way back to the normal media output (Bluetooth) after choosing a call-style
+   *  output like "Speakerphone". */
+  async rebuild() {
+    const old = this.ctx; if (!old) return;
+    clearInterval(this.timer); clearInterval(this.etimer);
+    const wasTalking = this.talking;
+    try { if (this.src) this.src.disconnect(); } catch {}
+    if (this.effect) { try { this.effect.output.disconnect(); this.effect.dispose(); } catch {} this.effect = null; }
+    if (this.sinkEl) { try { this.sinkEl.pause(); this.sinkEl.srcObject = null; } catch {} }
+    this.sinkEl = null; this.sinkDest = null; this.viaEl = false;
+    this.ctx = null; this.notchHz = []; this.notchAt = 0;
+    try { if (old.setSinkId) await old.setSinkId(''); } catch {}
+    try { await old.close(); } catch {}
+    this.s.output = '';
+    const ctx = this.ensureContext();
+    try { await ctx.resume(); } catch {}
+    if (this.stream) { this.src = ctx.createMediaStreamSource(this.stream); this.src.connect(this.trim); this.loop(); }
+    this.setTalk(wasTalking);
+    this.emit('rebuilt');
   }
 }
 

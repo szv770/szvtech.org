@@ -7,15 +7,28 @@
 //
 // Every effect is loudness-matched to 'none' at speaking level and stays below
 // clipping. fx.latencyMs is the average delay the effect adds to the voice.
+// Echo safety (phone mic -> Bluetooth speaker): no effect has a long delay or
+// a long feedback loop; the only tails are short reverbs (<= 1.5 s, <= 30% wet)
+// and tiny comb filters (< 10 ms).
 
 export const EFFECTS = [
-  { id: 'none',      name: 'Natural',   hint: 'Your real voice' },
-  { id: 'deep',      name: 'Deep',      hint: 'Low, giant voice' },
-  { id: 'chipmunk',  name: 'Chipmunk',  hint: 'High and squeaky' },
-  { id: 'radio',     name: 'Radio',     hint: 'Walkie-talkie crackle' },
-  { id: 'stadium',   name: 'Stadium',   hint: 'Big-room echo' },
-  { id: 'robot',     name: 'Robot',     hint: 'Machine voice' },
-  { id: 'announcer', name: 'Announcer', hint: 'Radio-host voice' },
+  { id: 'none',       name: 'Natural',     group: 'Classic',   hint: 'Your real voice' },
+  { id: 'deep',       name: 'Deep',        group: 'Classic',   hint: 'Low, giant voice' },
+  { id: 'chipmunk',   name: 'Chipmunk',    group: 'Classic',   hint: 'High and squeaky' },
+  { id: 'radio',      name: 'Radio',       group: 'Classic',   hint: 'Walkie-talkie crackle' },
+  { id: 'stadium',    name: 'Stadium',     group: 'Classic',   hint: 'Big-room echo' },
+  { id: 'robot',      name: 'Robot',       group: 'Classic',   hint: 'Machine voice' },
+  { id: 'announcer',  name: 'Announcer',   group: 'Classic',   hint: 'Radio-host voice' },
+  { id: 'monster',    name: 'Monster',     group: 'Creatures', hint: 'Huge and growly' },
+  { id: 'alien',      name: 'Alien',       group: 'Creatures', hint: 'Wobbly sci-fi' },
+  { id: 'ghost',      name: 'Ghost',       group: 'Creatures', hint: 'Airy and haunted' },
+  { id: 'darklord',   name: 'Dark Lord',   group: 'Sci-fi',    hint: 'Deep villain' },
+  { id: 'cyborg',     name: 'Cyborg',      group: 'Sci-fi',    hint: 'Metal and deep' },
+  { id: 'spaceradio', name: 'Space radio', group: 'Sci-fi',    hint: 'Mission control' },
+  { id: 'helium',     name: 'Helium',      group: 'Silly',     hint: 'Balloon voice' },
+  { id: 'kid',        name: 'Little kid',  group: 'Silly',     hint: 'Small and bright' },
+  { id: 'oldman',     name: 'Old man',     group: 'Silly',     hint: 'Shaky and thin' },
+  { id: 'duck',       name: 'Duck',        group: 'Silly',     hint: 'Quack quack' },
 ];
 
 // Per-context cache of generated buffers (saw/fade shapes, noise, impulses).
@@ -148,6 +161,59 @@ function hallImpulse(ctx, seconds) {
   });
 }
 
+// Transparent up to `knee`, then rounds peaks off smoothly so they never pass
+// `ceiling`. Unlike softClipCurve it adds no gain at normal levels.
+function limitCurve(ctx, knee = 0.7, ceiling = 0.97) {
+  return cached(ctx, 'lim' + knee + ':' + ceiling, () => {
+    const n = 4096, c = new Float32Array(n), room = ceiling - knee;
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * 2 - 1, a = Math.abs(x);
+      c[i] = Math.sign(x) * (a <= knee ? a : knee + room * Math.tanh((a - knee) / room));
+    }
+    return c;
+  });
+}
+function shaper(b, curve, oversample = '2x') {
+  const w = b.keep(b.ctx.createWaveShaper());
+  w.curve = curve; w.oversample = oversample;
+  return w;
+}
+// Safety limiter at the end of hotter chains.
+function limiter(b, knee, ceiling) { return shaper(b, limitCurve(b.ctx, knee, ceiling), 'none'); }
+
+// Delay-line vibrato: delay time wobbles around `base` by +-`depth` seconds.
+function vibrato(b, rate, depth, base = 0.006) {
+  const d = b.delay(base, 0.05);
+  const lfo = b.osc('sine', rate), amt = b.gain(depth);
+  b.chain(lfo, amt, d.delayTime);
+  lfo.start(b.ctx.currentTime);
+  return { input: d, output: d, latencyMs: Math.round(base * 1000) };
+}
+// Amplitude wobble: gain swings between 1 - 2*depth and 1.
+function tremolo(b, rate, depth) {
+  const g = b.gain(1 - depth);
+  const lfo = b.osc('sine', rate), amt = b.gain(depth);
+  b.chain(lfo, amt, g.gain);
+  lfo.start(b.ctx.currentTime);
+  return g;
+}
+// Short feedback comb (metallic ring). `sec` stays < 10 ms, so it is a tone,
+// never an audible echo.
+function comb(b, sec, feedback, wet) {
+  const input = b.gain(1), output = b.gain(1);
+  const d = b.delay(sec, 0.05), fb = b.gain(feedback), w = b.gain(wet);
+  input.connect(output);
+  input.connect(d); d.connect(fb); fb.connect(d); d.connect(w); w.connect(output);
+  return { input, output };
+}
+// Pitch shift -> tone chain -> loudness trim -> safety limiter.
+function pitched(b, semis, chain, trim) {
+  const ps = pitchShifter(b, semis);
+  const out = b.gain(1);
+  b.chain(ps.output, ...chain, b.gain(trim), limiter(b), out);
+  return { input: ps.input, output: out, latencyMs: ps.latencyMs };
+}
+
 // ---- the effects ------------------------------------------------------------
 const BUILD = {
   deep(b) {
@@ -239,6 +305,123 @@ const BUILD = {
     // DynamicsCompressor has ~6 ms look-ahead in Chromium.
     return { input, output, latencyMs: 6 };
   },
+  // ---- Creatures ----
+  monster(b) {
+    const { ctx } = b;
+    const ps = pitchShifter(b, -9);
+    const body = b.biquad('lowshelf', 200, 0.707, 4);
+    const mud = b.biquad('peaking', 350, 1, -2);
+    // grit: a parallel soft-clipped copy, darkened, under the clean voice
+    const drive = b.gain(3), grit = shaper(b, softClipCurve(ctx, 2.5, 0.5)), gritTone = b.biquad('lowpass', 2500, 0.707), gritMix = b.gain(0.35);
+    const sum = b.gain(1);
+    b.chain(ps.output, body, mud, sum);
+    b.chain(mud, drive, grit, gritTone, gritMix, sum);
+    const trim = b.gain(TRIM.monster), lim = limiter(b), out = b.gain(1);
+    b.chain(sum, trim, lim, out);
+    return { input: ps.input, output: out, latencyMs: ps.latencyMs };
+  },
+  alien(b) {
+    const { ctx } = b;
+    const ps = pitchShifter(b, 4);
+    const vib = vibrato(b, 3.2, 0.0018);            // slow wobble, about +-0.6 semitone
+    const input = ps.input;
+    ps.output.connect(vib.input);
+    const sum = b.gain(1), dry = b.gain(0.85);
+    vib.output.connect(dry); dry.connect(sum);
+    const ring = b.gain(0), carrier = b.osc('sine', 440), ringMix = b.gain(0.3);
+    carrier.connect(ring.gain); vib.output.connect(ring); ring.connect(ringMix); ringMix.connect(sum);
+    carrier.start(ctx.currentTime);
+    const air = b.biquad('highshelf', 4000, 0.707, 2);
+    const trim = b.gain(TRIM.alien), lim = limiter(b), out = b.gain(1);
+    b.chain(sum, air, trim, lim, out);
+    return { input, output: out, latencyMs: ps.latencyMs + vib.latencyMs };
+  },
+  ghost(b) {
+    const { ctx } = b;
+    const ps = pitchShifter(b, 2);
+    const hp = b.biquad('highpass', 220, 0.707);
+    const airy = b.biquad('highshelf', 3500, 0.707, 3);
+    const trem = tremolo(b, 3, 0.12);
+    const sum = b.gain(1);
+    b.chain(ps.output, hp, airy, trem);
+    const dry = b.gain(0.9);
+    b.chain(trem, dry, sum);
+    // short, diffuse room: 1.2 s, about 28% wet, no pre-delay echo
+    const conv = b.keep(ctx.createConvolver());
+    conv.normalize = true; conv.buffer = hallImpulse(ctx, 1.2);
+    const wetTone = b.biquad('lowpass', 5000, 0.707), wet = b.gain(0.28);
+    b.chain(trem, conv, wetTone, wet, sum);
+    const trim = b.gain(TRIM.ghost), lim = limiter(b), out = b.gain(1);
+    b.chain(sum, trim, lim, out);
+    return { input: ps.input, output: out, latencyMs: ps.latencyMs };
+  },
+  // ---- Sci-fi ----
+  darklord(b) {
+    const { ctx } = b;
+    const ps = pitchShifter(b, -6);
+    const hp = b.biquad('highpass', 80, 0.707);
+    const mask1 = b.biquad('peaking', 450, 2, 5), mask2 = b.biquad('peaking', 2000, 2.2, 4);
+    const lp = b.biquad('lowpass', 4500, 0.707);
+    const drive = b.gain(1.6), dist = shaper(b, softClipCurve(ctx, 1.4, 0.8));
+    const metal = comb(b, 0.0035, 0.3, 0.3);
+    const trim = b.gain(TRIM.darklord), lim = limiter(b), out = b.gain(1);
+    b.chain(ps.output, hp, mask1, mask2, lp, drive, dist, metal.input);
+    b.chain(metal.output, trim, lim, out);
+    return { input: ps.input, output: out, latencyMs: ps.latencyMs };
+  },
+  cyborg(b) {
+    const ps = pitchShifter(b, -3);
+    const metal = comb(b, 0.006, 0.5, 0.45);
+    const clarity = b.biquad('peaking', 2500, 1, 2);
+    const trim = b.gain(TRIM.cyborg), lim = limiter(b), out = b.gain(1);
+    b.chain(ps.output, metal.input);
+    b.chain(metal.output, clarity, trim, lim, out);
+    return { input: ps.input, output: out, latencyMs: ps.latencyMs };
+  },
+  spaceradio(b) {
+    const { ctx } = b;
+    const input = b.gain(1);
+    const hp1 = b.biquad('highpass', 500, 0.707), hp2 = b.biquad('highpass', 500, 0.707);
+    const lp1 = b.biquad('lowpass', 2800, 0.707), lp2 = b.biquad('lowpass', 2800, 0.707);
+    const mid = b.biquad('peaking', 1400, 1, 3);
+    const drive = b.gain(3), sat = shaper(b, softClipCurve(ctx, 2.2));
+    const output = b.gain(TRIM.spaceradio);
+    b.chain(input, hp1, hp2, mid, lp1, lp2, drive, sat, output);
+    // quiet static bed (about -46 dBFS), band-limited like the voice
+    const hiss = b.source(noiseBuffer(ctx));
+    const band = b.biquad('bandpass', 1800, 0.8), hissGain = b.gain(0.006);
+    b.chain(hiss, band, hissGain, output);
+    hiss.start(ctx.currentTime);
+    return { input, output, latencyMs: 0 };
+  },
+  // ---- Silly ----
+  helium(b) {
+    return pitched(b, 9, [b.biquad('highshelf', 6000, 0.707, -4)], TRIM.helium);
+  },
+  kid(b) {
+    return pitched(b, 5, [b.biquad('highshelf', 2800, 0.707, 3), b.biquad('lowshelf', 200, 0.707, -3)], TRIM.kid);
+  },
+  oldman(b) {
+    const ps = pitchShifter(b, -2);
+    const vib = vibrato(b, 6, 0.00025, 0.003);     // fast, subtle shake
+    const trem = tremolo(b, 6, 0.1);
+    const thin = b.biquad('highpass', 160, 0.707), dull = b.biquad('lowpass', 6500, 0.707);
+    const trim = b.gain(TRIM.oldman), lim = limiter(b), out = b.gain(1);
+    b.chain(ps.output, vib.input); b.chain(vib.output, thin, dull, trem, trim, lim, out);
+    return { input: ps.input, output: out, latencyMs: ps.latencyMs + vib.latencyMs };
+  },
+  duck(b) {
+    return pitched(b, 7, [
+      b.biquad('highpass', 450, 0.9), b.biquad('lowpass', 3800, 0.9),
+      b.biquad('peaking', 1500, 3, 7), b.biquad('peaking', 900, 1, -3),
+    ], TRIM.duck);
+  },
+};
+
+// Output trims that match each new voice's loudness to Natural (measured).
+const TRIM = {
+  monster: 0.75, alien: 1.32, ghost: 1.6, darklord: 0.48, cyborg: 0.85, spaceradio: 0.39,
+  helium: 1.22, kid: 1.1, oldman: 1.4, duck: 1.55,
 };
 
 export function createEffect(ctx, id) {

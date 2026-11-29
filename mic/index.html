@@ -14,7 +14,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600;700&family=Syne:wght@600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/mic/mic.css?v=4f2f0b691e">
+<link rel="stylesheet" href="/mic/mic.css?v=6c5a77fec5">
 </head>
 <body>
 <div class="bg" aria-hidden="true"><i class="bg__glow"></i></div>
@@ -63,6 +63,16 @@
         <div class="vol__head"><label for="boost" class="lab">Volume</label><output class="mono" id="boostOut" for="boost">+9 dB</output></div>
         <input type="range" id="boost" min="-12" max="24" step="1" value="9" aria-describedby="boostOut">
         <div class="meter" aria-hidden="true"><i class="meter__fill" id="meterFill"></i><i class="meter__peak" id="meterPeak"></i><span class="meter__clip mono" id="meterClip">LOUD</span></div>
+      </div>
+
+      <div class="echo">
+        <div class="vol__head"><span class="lab" id="echoLab">Echo killer</span><span class="echo__state mono" id="echoState">Ready</span></div>
+        <div class="mode mode--3" role="radiogroup" aria-labelledby="echoLab" id="echoSeg">
+          <button type="button" role="radio" class="mode__opt" data-echo="off" aria-checked="false">Off</button>
+          <button type="button" role="radio" class="mode__opt" data-echo="normal" aria-checked="true">Normal</button>
+          <button type="button" role="radio" class="mode__opt" data-echo="strong" aria-checked="false">Strong</button>
+          <i class="mode__pill" aria-hidden="true"></i>
+        </div>
       </div>
 
       <button class="spk" id="spkBtn" type="button" aria-haspopup="dialog">
@@ -139,6 +149,8 @@
     <h3>Good to know</h3>
     <ul class="faq">
       <li><b>Small delay?</b> Bluetooth always adds about 0.1&ndash;0.3 s, on every phone and app. The page itself adds very little. <em>Measure delay</em> shows the real number for your speaker.</li>
+      <li><b>Echo (your words bouncing back)?</b> Keep <em>Echo killer</em> on Normal: it learns your speaker&rsquo;s delay in a few seconds and quiets the mic whenever it only hears the speaker. Still echoey? Try <em>Strong</em>, turn the Volume down a notch, and point the bottom of the phone away from the speaker. Tip: run <em>Measure delay</em> once and the Echo killer knows your speaker instantly.</li>
+      <li><b>Hear yourself a little late?</b> That&rsquo;s Bluetooth&rsquo;s built-in delay (about 0.2 s). Nothing can remove it; standing further from the speaker makes it less noticeable.</li>
       <li><b>Squeal or whistle?</b> Squeal guard catches it automatically and cuts that one pitch. Still ringing: lower the volume, move further away, or turn on <em>Echo control</em>.</li>
       <li><b>Sounds like a phone call (muffled)?</b> The phone is using the speaker&rsquo;s own mic. In Settings pick your phone&rsquo;s mic, and keep <em>Echo control</em> off.</li>
       <li><b>Background noise?</b> Turn on <em>Noise reduction</em>, or pick the &ldquo;Clear voice&rdquo; EQ.</li>
@@ -171,7 +183,7 @@
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <noscript><p class="ns">The mic needs JavaScript.</p></noscript>
-<script type="module" src="/mic/mic.js?v=78b8aad278"></script>
+<script type="module" src="/mic/mic.js?v=5402652abc"></script>
 <script type="module" src="/assets/chrome.js?v=68c7b7c9b1"></script>
 </body>
 </html>
