@@ -33,7 +33,18 @@ export const EQ_PRESETS = [
 ];
 
 export const supported = () => !!(AC && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
-export const canPickOutput = () => !!(AC && ('setSinkId' in AC.prototype));
+/** How this browser can choose a speaker:
+ *  'context' = Chrome/Edge (AudioContext.setSinkId, instant, no extra delay)
+ *  'element' = Firefox (route through an <audio> element with setSinkId)
+ *  'none'    = the phone/OS decides (iPhone, most phones) */
+export const outputMode = () => {
+  if (AC && 'setSinkId' in AC.prototype) return 'context';
+  if (typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype) return 'element';
+  return 'none';
+};
+export const canPickOutput = () => outputMode() !== 'none';
+/** Firefox has its own speaker chooser dialog. */
+export const hasOutputChooser = () => !!(navigator.mediaDevices && navigator.mediaDevices.selectAudioOutput);
 export const isSecure = () => window.isSecureContext !== false;
 
 export class MicEngine extends EventTarget {
@@ -100,6 +111,7 @@ export class MicEngine extends EventTarget {
 
     ctx.addEventListener?.('statechange', () => this.emit('state', ctx.state));
     this.apply();
+    if (this.s.output && outputMode() !== 'none') this.setOutput(this.s.output).catch(() => { this.s.output = ''; });
     return ctx;
   }
 
@@ -239,12 +251,56 @@ export class MicEngine extends EventTarget {
 
   async resume() { if (this.ctx && this.ctx.state !== 'running') { try { await this.ctx.resume(); } catch {} } return this.ctx && this.ctx.state; }
 
-  /* ---------- output picker (desktop Chrome/Edge; phones follow the system) ---------- */
+  /* ---------- speaker picker ---------- */
   async setOutput(id) {
-    this.s.output = id || '';
-    if (!this.ctx || !canPickOutput()) return false;
-    await this.ctx.setSinkId(id || '');
+    id = id || '';
+    const mode = outputMode();
+    if (mode === 'none') { this.s.output = ''; return false; }
+    const ctx = this.ensureContext();
+    if (mode === 'context') {
+      await ctx.setSinkId(id);
+    } else {
+      // Firefox: master -> MediaStream -> <audio sinkId>. Only used for a non-default speaker.
+      if (id) {
+        if (!this.sinkEl) {
+          this.sinkDest = ctx.createMediaStreamDestination();
+          this.sinkEl = new Audio(); this.sinkEl.autoplay = true;
+          this.sinkEl.srcObject = this.sinkDest.stream;
+        }
+        await this.sinkEl.setSinkId(id);
+        if (!this.viaEl) {
+          try { this.master.disconnect(ctx.destination); } catch {}
+          this.master.connect(this.sinkDest); this.viaEl = true;
+        }
+        try { await this.sinkEl.play(); } catch {}
+      } else if (this.viaEl) {
+        try { this.master.disconnect(this.sinkDest); } catch {}
+        this.master.connect(ctx.destination); this.viaEl = false;
+        try { this.sinkEl.pause(); } catch {}
+      }
+    }
+    this.s.output = id;
     return true;
+  }
+  /** Firefox: open the browser's own speaker chooser. Resolves {deviceId,label} or null. */
+  async chooseOutput() {
+    if (!hasOutputChooser()) return null;
+    const d = await navigator.mediaDevices.selectAudioOutput();
+    if (!d) return null;
+    await this.setOutput(d.deviceId);
+    return { deviceId: d.deviceId, label: d.label };
+  }
+  /** Speakers the browser will name. Labels need mic permission in most browsers. */
+  async outputs() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return { list: [], def: '' };
+    let devs = [];
+    try { devs = await navigator.mediaDevices.enumerateDevices(); } catch { return { list: [], def: '' }; }
+    const outs = devs.filter((d) => d.kind === 'audiooutput');
+    const defDev = outs.find((d) => d.deviceId === 'default');
+    const def = defDev ? defDev.label.replace(/^(default|standard|par défaut)\s*[-–:]\s*/i, '') : '';
+    const list = outs.filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
+      .map((d) => ({ id: d.deviceId, label: d.label }));
+    return { list, def };
   }
 
   /* ---------- meters + squeal guard ---------- */

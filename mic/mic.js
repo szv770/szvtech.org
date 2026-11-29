@@ -1,7 +1,7 @@
 /* /mic — UI controller. The audio lives in engine.js; effects in fx.js;
    sound buttons in sfx.js; squeal + delay maths in howl.js (unit-tested). */
 
-import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, canPickOutput, isSecure } from '/mic/engine.js?v=1a029a54bd';
+import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure } from '/mic/engine.js?v=0a9ad08032';
 import { EFFECTS } from '/mic/fx.js?v=311af16924';
 import { SOUNDS, TEST_ID } from '/mic/sfx.js?v=bd6931399e';
 
@@ -365,7 +365,7 @@ function playRec() {
 recAgain.addEventListener('click', playRec);
 
 /* ---------- devices ---------- */
-const inputSel = $('#inputSel'), outputSel = $('#outputSel');
+const inputSel = $('#inputSel');
 async function listDevices() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
   let devs = [];
@@ -376,27 +376,24 @@ async function listDevices() {
   inputSel.value = S.input && ins.some((d) => d.deviceId === S.input) ? S.input : '';
   const usedLabel = (ins.find((d) => d.deviceId === (S.input || cur)) || {}).label || engine.info().label;
   $('#inputWarn').hidden = !/bluetooth|headset|hands-?free|airpods|buds|\bbt\b/i.test(usedLabel || '');
-  if (canPickOutput()) {
-    const outs = devs.filter((d) => d.kind === 'audiooutput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
-    if (outs.length) {
-      $('#outputRow').hidden = false;
-      outputSel.innerHTML = '<option value="">System default</option>' + outs.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Speaker ${i + 1}`)}</option>`).join('');
-      outputSel.value = S.output && outs.some((d) => d.deviceId === S.output) ? S.output : '';
-    }
-  }
+  paintSpeaker();
 }
 inputSel.addEventListener('change', async () => {
   S.input = inputSel.value; save();
   if (st.open) { try { await engine.reopen({ input: S.input }); toast('Switched microphone'); listDevices(); } catch { toast('Couldn’t switch microphone.'); } }
   else engine.set({ input: S.input });
 });
-outputSel.addEventListener('change', async () => {
-  S.output = outputSel.value; save();
-  try { await engine.setOutput(S.output); toast('Switched speaker'); } catch { toast('Couldn’t switch speaker.'); }
-});
 engine.addEventListener('input-reset', () => { S.input = ''; save(); toast('That mic is gone. Using the default one.'); });
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
-  navigator.mediaDevices.addEventListener('devicechange', () => { if (st.open) { listDevices(); toast('Audio device changed', 1800); } });
+  navigator.mediaDevices.addEventListener('devicechange', async () => {
+    // a picked speaker that vanished (Bluetooth off): fall back to the default quietly
+    if (S.output) {
+      const { list } = await engine.outputs();
+      if (list.length && !list.some((d) => d.id === S.output)) { try { await engine.setOutput(''); } catch {} S.output = ''; save(); toast('That speaker disconnected. Back to the default.'); }
+    }
+    if (st.open) { listDevices(); toast('Audio device changed', 1800); } else paintSpeaker();
+    if (!spkSheet.hidden) renderOutputs();
+  });
 }
 
 /* ---------- interruptions (calls, Bluetooth drop, screen lock) ---------- */
@@ -494,23 +491,102 @@ function paintMeter(v, pk) {
   meterPeak.style.left = `calc(${(pk * 100).toFixed(1)}% - 2px)`;
 }
 
-/* ---------- how-to sheet ---------- */
+/* ---------- sheets (how-to + speaker) ---------- */
 const sheet = $('#sheet'), back = $('#sheetBack');
-let lastFocus = null;
-function openSheet() {
-  lastFocus = document.activeElement;
-  sheet.hidden = back.hidden = false;
-  requestAnimationFrame(() => { sheet.classList.add('is-open'); back.classList.add('is-open'); sheet.focus(); });
+let lastFocus = null, openEl = null;
+function openSheet(el = sheet) {
+  if (openEl) closeSheet(true);
+  lastFocus = document.activeElement; openEl = el;
+  el.hidden = back.hidden = false;
+  requestAnimationFrame(() => { el.classList.add('is-open'); back.classList.add('is-open'); el.focus(); });
 }
-function closeSheet() {
-  sheet.classList.remove('is-open'); back.classList.remove('is-open');
-  setTimeout(() => { sheet.hidden = back.hidden = true; }, 400);
+function closeSheet(instant) {
+  const el = openEl; if (!el) return;
+  openEl = null;
+  el.classList.remove('is-open'); back.classList.remove('is-open');
+  if (instant === true) { el.hidden = true; return; }
+  setTimeout(() => { if (openEl !== el) el.hidden = true; if (!openEl) back.hidden = true; }, 400);
   if (lastFocus) lastFocus.focus();
 }
-$('#guideBtn').addEventListener('click', openSheet);
+$('#guideBtn').addEventListener('click', () => openSheet(sheet));
 $('#sheetClose').addEventListener('click', closeSheet);
+document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', closeSheet));
 back.addEventListener('click', closeSheet);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !sheet.hidden) closeSheet(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && openEl) closeSheet(); });
+
+/* ---------- speaker picker ---------- */
+const spkBtn = $('#spkBtn'), spkName = $('#spkName'), spkIcon = $('#spkIcon');
+const spkSheet = $('#spkSheet'), outsBox = $('#outs'), spkNote = $('#spkNote'), spkChoose = $('#spkChoose');
+const OUT_ICONS = {
+  bt: `<svg ${A}><path d="m7 7.5 10 9-5 4.5v-18l5 4.5-10 9"/></svg>`,
+  phone: `<svg ${A}><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>`,
+  head: `<svg ${A}><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3.5" y="14" width="4" height="6.5" rx="1.5"/><rect x="16.5" y="14" width="4" height="6.5" rx="1.5"/></svg>`,
+  tv: `<svg ${A}><rect x="2.5" y="4.5" width="19" height="12.5" rx="2"/><path d="M8 20.5h8"/></svg>`,
+  spk: `<svg ${A}><rect x="5.5" y="2.5" width="13" height="19" rx="3"/><circle cx="12" cy="14.5" r="3.5"/><circle cx="12" cy="7" r="1.2"/></svg>`,
+};
+const kindOf = (label = '') => {
+  const l = label.toLowerCase();
+  if (/head(phone|set)|earphone|airpods|buds|beats/.test(l)) return 'head';
+  if (/bluetooth|jbl|bose|sony|soundlink|soundcore|anker|ultimate ears|\bue\b|boom|flip|charge|marshall|harman|tribit|\bbt\b/.test(l)) return 'bt';
+  if (/hdmi|display|tv|monitor/.test(l)) return 'tv';
+  if (/built-?in|internal|phone|speakerphone|earpiece|macbook|laptop/.test(l)) return 'phone';
+  return 'spk';
+};
+let outCache = { list: [], def: '' };
+async function paintSpeaker() {
+  const mode = outputMode();
+  if (mode === 'none') {
+    spkName.textContent = 'Whatever your phone is using';
+    spkIcon.innerHTML = OUT_ICONS.phone;
+    return;
+  }
+  outCache = await engine.outputs();
+  const cur = S.output && outCache.list.find((d) => d.id === S.output);
+  const label = cur ? (cur.label || 'Chosen speaker') : (outCache.def || 'System default');
+  spkName.textContent = label;
+  spkIcon.innerHTML = OUT_ICONS[kindOf(label)];
+}
+function renderOutputs() {
+  const mode = outputMode();
+  outsBox.innerHTML = ''; spkNote.innerHTML = '';
+  spkChoose.hidden = !(mode === 'element' && hasOutputChooser());
+  const phoneTip = '<p class="tip"><b>To use the phone&rsquo;s own speaker:</b> turn Bluetooth off, or disconnect the speaker in Bluetooth settings. <b>To use the Bluetooth speaker:</b> connect it, and the sound moves there by itself.</p>';
+  if (mode === 'none') {
+    spkNote.innerHTML = '<p>On this phone the browser can&rsquo;t pick the speaker. <b>Your phone decides:</b> sound goes to the connected Bluetooth speaker, or to the phone speaker when nothing is connected.</p>' + phoneTip;
+    return;
+  }
+  const rows = [{ id: '', label: outCache.def ? `System default` : 'System default', sub: outCache.def || 'Follows your device settings' }]
+    .concat(outCache.list.map((d, i) => ({ id: d.id, label: d.label || `Speaker ${i + 1}`, sub: '' })));
+  const noNames = outCache.list.length && outCache.list.every((d) => !d.label);
+  outsBox.innerHTML = rows.map((r) => {
+    const k = r.id ? kindOf(r.label) : kindOf(outCache.def);
+    return `<button type="button" role="radio" class="out" data-id="${esc(r.id)}" aria-checked="${String((S.output || '') === r.id)}"><span class="out__i">${OUT_ICONS[k]}</span><span class="out__t"><b>${esc(r.label)}</b>${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span><i class="out__ck" aria-hidden="true"></i></button>`;
+  }).join('');
+  if (!outCache.list.length) spkNote.innerHTML = (mode === 'context' ? '<p>The browser isn&rsquo;t listing other speakers here, so your device decides.</p>' : '') + phoneTip;
+  else if (noNames || !st.open) spkNote.innerHTML = '<p>Speaker names show after you allow the microphone once (tap <b>Go live</b>).</p>';
+  else spkNote.innerHTML = '<p>Don&rsquo;t see your Bluetooth speaker? Connect it in your phone or computer&rsquo;s Bluetooth settings first. It appears here by itself.</p>';
+}
+spkBtn.addEventListener('click', async () => { await paintSpeaker(); renderOutputs(); openSheet(spkSheet); });
+async function pickOutput(id, row) {
+  if (row) row.classList.add('is-busy');
+  try {
+    await engine.setOutput(id);
+    S.output = id; save();
+    await paintSpeaker(); renderOutputs();
+    buzz(8);
+    engine.sound('ding').catch(() => {});      // a quick "you're here" on the new speaker
+    toast(`Playing on ${spkName.textContent}`, 1800);
+  } catch (e) {
+    console.warn(e);
+    if (row) row.classList.remove('is-busy');
+    toast(e && e.name === 'NotAllowedError' ? 'The browser blocked switching speakers.' : 'Couldn’t switch to that speaker.');
+  }
+}
+outsBox.addEventListener('click', (e) => { const r = e.target.closest('.out'); if (r) pickOutput(r.dataset.id, r); });
+spkChoose.addEventListener('click', async () => {
+  try { const d = await engine.chooseOutput(); if (d) { S.output = d.deviceId; save(); await paintSpeaker(); renderOutputs(); engine.sound('ding').catch(() => {}); toast(`Playing on ${d.label || 'that speaker'}`, 1800); } }
+  catch (e) { if (e && e.name !== 'NotAllowedError' && e.name !== 'AbortError') toast('Couldn’t open the speaker list.'); }
+});
 
 /* ---------- reset ---------- */
 $('#resetAll').addEventListener('click', async () => {
@@ -520,6 +596,8 @@ $('#resetAll').addEventListener('click', async () => {
   Object.assign(engine.s, S);
   init();
   if (needReopen) { try { await engine.reopen({}); } catch {} }
+  try { await engine.setOutput(''); } catch {}
+  paintSpeaker();
   toast('Back to the defaults');
 });
 
@@ -531,7 +609,7 @@ function init() {
 document.querySelectorAll('.card').forEach((c, i) => c.style.setProperty('--i', i));
 init();
 if (!supported()) setHint('This browser can&rsquo;t use the microphone. Try Chrome, Safari or Firefox.', true);
-// first visit: open the guide once on phones so setup is obvious
-try { if (!localStorage.getItem(KEY + '-seen')) { localStorage.setItem(KEY + '-seen', '1'); } } catch {}
+paintSpeaker();
+if (S.output && outputMode() !== 'none') engine.outputs().then(({ list }) => { if (!list.some((d) => d.id === S.output)) { S.output = ''; save(); paintSpeaker(); } });
 requestAnimationFrame(drawIdle);
 window.addEventListener('resize', () => { if (!rafOn) drawIdle(); if (lastRec) drawWave(lastRec); });
