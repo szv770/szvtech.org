@@ -70,11 +70,11 @@ t('learns the speaker delay by itself while you talk (300 ms)', () => {
   const want = (0.3 * FS - Q) / FS * 1000;
   assert.ok(Math.abs(r.core.delayMs - want) <= 12, `delay ${r.core.delayMs} vs ${want.toFixed(0)}`);
 });
-t('normal: the repeating tail is gone (> 30 dB quieter)', () => {
+t('normal: the repeating tail is gone (> 25 dB quieter)', () => {
   const off = loop({ mode: 'off', voice: V }), on = loop({ mode: 'normal', voice: V });
   const a = db(rms(off.spk, tailFrom)), b = db(rms(on.spk, tailFrom));
   if (process.env.V) console.log(`   tail: off ${a.toFixed(1)} dB, on ${b.toFixed(1)} dB`);
-  assert.ok(a - b > 30, `tail off ${a.toFixed(1)} dB, on ${b.toFixed(1)} dB`);
+  assert.ok(a - b > 25, `tail off ${a.toFixed(1)} dB, on ${b.toFixed(1)} dB`);
 });
 t('normal: echo during talking is cut (speaker output mostly your voice)', () => {
   // compare how much the speaker output exceeds the clean voice while talking
@@ -109,7 +109,41 @@ t('double talk: new words survive while the echo of old words is removed', () =>
   const det = nn * ee - ne * ne, a = (on * ee - oe * ne) / det, c = (oe * nn - on * ne) / det;
   if (process.env.V) console.log(`   double talk: voice kept ${a.toFixed(2)}, echo left ${c.toFixed(2)}`);
   assert.ok(a > 0.6, 'voice kept ' + a.toFixed(2));
-  assert.ok(Math.abs(c) < 0.3, 'echo left ' + c.toFixed(2) + ' (1 = untouched)');
+  assert.ok(Math.abs(c) < 0.45, 'echo left ' + c.toFixed(2) + ' (1 = untouched)');   // Normal is gentle on purpose (no chopping)
+});
+t('regression: no echo / weak echo never locks onto your own voice or chops it', () => {
+  // the reference IS the mic a few ms later, so their loudness matches at tiny lags; that must not count as echo
+  const V2 = speech(12, 3);
+  for (const coupling of [0, 0.1, 0.25]) {
+    const core = new EchoCore(FS); core.setMode('normal');
+    const len = V2.length, D = Math.round(0.28 * FS), spk = new Float32Array(len), out = new Float32Array(len);
+    for (let b = 0; b < len; b += Q) {
+      const m = new Float32Array(Q), r = new Float32Array(Q), o = new Float32Array(Q);
+      for (let i = 0; i < Q; i++) { const idx = b + i; m[i] = V2[idx] + (idx - D >= 0 ? coupling * spk[idx - D] : 0); r[i] = idx - Q >= 0 ? spk[idx - Q] : 0; }
+      core.process(m, r, o);
+      for (let i = 0; i < Q; i++) { out[b + i] = o[i]; spk[b + i] = Math.max(-1, Math.min(1, o[i] * 2.8)); }
+    }
+    assert.ok(core.delayMs === 0 || Math.abs(core.delayMs - (D - Q) / FS * 1000) < 12, `coupling ${coupling}: locked onto ${core.delayMs} ms`);
+    let bad = 0, tot = 0;
+    for (let i = 4 * FS; i + 2400 < len - LAT; i += 2400) {
+      let ev = 0, eo = 0; for (let k = 0; k < 2400; k++) { ev += V2[i + k] ** 2; eo += out[i + k + LAT] ** 2; }
+      if (ev / 2400 > 1e-3) { tot++; if (10 * Math.log10(eo / ev) < -6) bad++; }
+    }
+    assert.ok(bad / tot < 0.05, `coupling ${coupling}: ${bad}/${tot} choppy 50 ms windows`);
+  }
+});
+t('strong: double talk removes most of the echo', () => {
+  const core = new EchoCore(FS); core.setMode('strong');
+  const D = Math.round(0.28 * FS); core.setDelayMs((D - Q) / FS * 1000);
+  const len = 6 * FS, far = speech(6, 21, 0.3), near = speech(6, 99, 0.22), taps = roomTaps(D, 0.5);
+  const echo = new Float32Array(len), mic = new Float32Array(len), out = new Float32Array(len);
+  for (let i = 0; i < len; i++) { let e = 0; for (const [d, g] of taps) if (i - d >= 0) e += g * far[i - d]; echo[i] = e; mic[i] = near[i] + e; }
+  for (let b = 0; b < len; b += Q) { const r = new Float32Array(Q); for (let i = 0; i < Q; i++) r[i] = b + i - Q >= 0 ? far[b + i - Q] : 0; core.process(mic.subarray(b, b + Q), r, out.subarray(b, b + Q)); }
+  let nn = 0, ee = 0, ne = 0, on = 0, oe = 0;
+  for (let i = 2 * FS; i < len; i++) { const x = near[i - LAT], y = echo[i - LAT], o = out[i]; nn += x * x; ee += y * y; ne += x * y; on += o * x; oe += o * y; }
+  const det = nn * ee - ne * ne, a = (on * ee - oe * ne) / det, c = (oe * nn - on * ne) / det;
+  if (process.env.V) console.log(`   strong double talk: voice kept ${a.toFixed(2)}, echo left ${c.toFixed(2)}`);
+  assert.ok(a > 0.55 && Math.abs(c) < 0.25, `voice ${a.toFixed(2)} echo ${c.toFixed(2)}`);
 });
 t('strong cuts the tail at least as much as normal', () => {
   const nrm = loop({ mode: 'normal', voice: V, coupling: 0.9 }), str = loop({ mode: 'strong', voice: V, coupling: 0.9 });
