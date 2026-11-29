@@ -1,7 +1,7 @@
 /* /mic — UI controller. The audio lives in engine.js; effects in fx.js;
    sound buttons in sfx.js; squeal + delay maths in howl.js (unit-tested). */
 
-import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid } from '/mic/engine.js?v=73f88f7504';
+import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid } from '/mic/engine.js?v=a8526dc01d';
 import { EFFECTS } from '/mic/fx.js?v=3452970d16';
 import { SOUNDS, TEST_ID } from '/mic/sfx.js?v=eb62d9ca90';
 
