@@ -10,7 +10,7 @@
    the device offers ("interactive"); the browser + Bluetooth add the rest.  */
 
 import { HowlTracker, covered, detectDelays } from '/mic/howl.js?v=571eaa1d3e';
-import { createEffect } from '/mic/fx.js?v=ab8c44920b';
+import { createEffect, createPitch } from '/mic/fx.js?v=05e8e54169';
 import { EchoGuard } from '/mic/echo.js?v=07107f0b7c';
 import { playSound } from '/mic/sfx.js?v=eb62d9ca90';
 
@@ -104,7 +104,9 @@ export class MicEngine extends EventTarget {
     prev.connect(this.fxIn);
     prev.connect(this.spec);                       // squeal watch: before the effect
     this.fxIn.connect(this.fxOut);                 // "Natural" until an effect is set
-    this.fxOut.connect(this.boost);
+    // user Pitch slider, on top of whatever voice is chosen
+    try { this.pitch = createPitch(ctx); this.fxOut.connect(this.pitch.input); this.pitch.output.connect(this.boost); }
+    catch (e) { this.pitch = null; this.fxOut.connect(this.boost); }
     this.boost.connect(this.leveler);
     this.leveler.connect(this.meter);
     this.leveler.connect(this.talk);
@@ -142,6 +144,7 @@ export class MicEngine extends EventTarget {
     if (k('guard') && !s.guard) this.clearNotches();
     if (k('effect')) this.setEffect(s.effect || 'none');
     if (k('echo')) this.echoMode(s.echo || 'off');
+    if (k('pitch') && this.pitch) this.pitch.setSemitones(Math.max(-12, Math.min(12, +s.pitch || 0)));
   }
 
   setEffect(id) {
@@ -443,6 +446,44 @@ export class MicEngine extends EventTarget {
     return playSound(ctx, this.sfxBus, id);
   }
 
+  /* ---------- file sounds + your own sound buttons ---------- */
+  async loadFile(url) {
+    this.files = this.files || new Map();
+    if (this.files.has(url)) return this.files.get(url);
+    const ctx = this.ensureContext();
+    const p = fetch(url).then((r) => { if (!r.ok) throw new Error('fetch ' + r.status); return r.arrayBuffer(); })
+      .then((ab) => new Promise((res, rej) => { const q = ctx.decodeAudioData(ab, res, rej); if (q && q.then) q.then(res, rej); }));
+    this.files.set(url, p);
+    p.catch(() => this.files.delete(url));
+    return p;
+  }
+  async playFile(url) {
+    const ctx = this.ensureContext();
+    if (ctx.state !== 'running') { try { await ctx.resume(); } catch {} }
+    const buf = await this.loadFile(url);
+    const stop = this.playBuffer(buf);
+    return { duration: buf.duration, stop };
+  }
+  /** Raw mic (before voices) for `secs`, speaker kept quiet. Resolves Float32Array at ctx.sampleRate. */
+  recordRaw(secs, onProgress) {
+    if (!this.live) return Promise.reject(new Error('not live'));
+    const ctx = this.ctx, want = Math.round(secs * ctx.sampleRate), parts = [];
+    let got = 0, done = false;
+    const wasTalking = this.talking;
+    this.setTalk(false);
+    return new Promise((resolve) => {
+      const untap = this.tap(this.trim, 1, ([d]) => { if (done) return; parts.push(d); got += d.length; onProgress && onProgress(Math.min(1, got / want), d); if (got >= want) finish(); });
+      const finish = () => {
+        if (done) return; done = true; untap();
+        this.setTalk(wasTalking);
+        const out = new Float32Array(Math.min(got, want)); let o = 0;
+        for (const p of parts) { const n = Math.min(p.length, out.length - o); if (n <= 0) break; out.set(p.subarray(0, n), o); o += n; }
+        resolve(out);
+      };
+      this.stopRaw = finish;
+    });
+  }
+
   /* ---------- tap recorder (ScriptProcessor: old but everywhere) ---------- */
   tap(sourceNode, channels, onFrame) {
     const ctx = this.ctx;
@@ -573,4 +614,52 @@ function join(parts) {
   const n = parts.reduce((s, p) => s + p.length, 0), out = new Float32Array(n);
   let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
   return out;
+}
+
+/** Render a recording into a finished sound button: trim silence, voice effect, optional
+ *  "angry" punch (drive + hot compression + bite), pitch, then normalise. Runs offline. */
+export async function renderPad(pcm, sampleRate, { effect = 'none', angry = false, pitch = 0 } = {}) {
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  // trim leading/trailing quiet (keep 40 ms of air)
+  let peak = 0; for (let i = 0; i < pcm.length; i++) peak = Math.max(peak, Math.abs(pcm[i]));
+  const thr = Math.max(0.01, peak * 0.06), pad = Math.round(0.04 * sampleRate);
+  let a = 0, b = pcm.length - 1;
+  while (a < b && Math.abs(pcm[a]) < thr) a++;
+  while (b > a && Math.abs(pcm[b]) < thr) b--;
+  a = Math.max(0, a - pad); b = Math.min(pcm.length - 1, b + pad * 3);
+  const clip = pcm.slice(a, b + 1);
+  const tail = Math.round(sampleRate * (effect === 'stadium' || effect === 'soundsystem' ? 2.2 : 0.4));
+  const ctx = new OAC(1, clip.length + tail, sampleRate);
+  const buf = ctx.createBuffer(1, clip.length, sampleRate); buf.getChannelData(0).set(clip);
+  const src = ctx.createBufferSource(); src.buffer = buf;
+  let node = src;
+  const fx = effect && effect !== 'none' ? createEffect(ctx, effect) : null;
+  if (fx) { node.connect(fx.input); node = fx.output; }
+  if (pitch) { const p = createPitch(ctx); p.setSemitones(pitch); node.connect(p.input); node = p.output; }
+  if (angry) {
+    const pre = ctx.createGain(); pre.gain.value = 2.2;
+    const drive = ctx.createWaveShaper(); const n = 1024, c = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const x = (i / (n - 1)) * 2 - 1; c[i] = Math.tanh(2.6 * x + 0.15) - Math.tanh(0.15); }
+    drive.curve = c; drive.oversample = '4x';
+    const dry = ctx.createGain(); dry.gain.value = 0.65; const wet = ctx.createGain(); wet.gain.value = 0.5;
+    const bite = ctx.createBiquadFilter(); bite.type = 'peaking'; bite.frequency.value = 2700; bite.Q.value = 0.9; bite.gain.value = 5;
+    const body = ctx.createBiquadFilter(); body.type = 'lowshelf'; body.frequency.value = 160; body.gain.value = 3;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -26; comp.knee.value = 4; comp.ratio.value = 7; comp.attack.value = 0.002; comp.release.value = 0.12;
+    const sum = ctx.createGain();
+    node.connect(dry); dry.connect(sum);
+    node.connect(pre); pre.connect(drive); drive.connect(wet); wet.connect(sum);
+    sum.connect(body); body.connect(bite); bite.connect(comp); node = comp;
+  }
+  node.connect(ctx.destination);
+  src.start();
+  const out = await new Promise((res, rej) => { ctx.oncomplete = (e) => res(e.renderedBuffer); const q = ctx.startRendering(); if (q && q.then) q.then(res, rej); });
+  const d = out.getChannelData(0);
+  // drop the silent end, normalise to -1 dBFS
+  let end = d.length - 1; while (end > 0 && Math.abs(d[end]) < 0.002) end--;
+  let pk = 0; for (let i = 0; i <= end; i++) pk = Math.max(pk, Math.abs(d[i]));
+  const g = pk > 0 ? 0.89 / pk : 1, res = new Float32Array(end + 1);
+  for (let i = 0; i <= end; i++) res[i] = d[i] * g;
+  if (fx) try { fx.dispose(); } catch {}
+  return res;
 }

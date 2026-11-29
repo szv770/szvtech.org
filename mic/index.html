@@ -14,7 +14,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600;700&family=Syne:wght@600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/mic/mic.css?v=0da99089ce">
+<link rel="stylesheet" href="/mic/mic.css?v=c9fe129eb2">
 </head>
 <body>
 <div class="bg" aria-hidden="true"><i class="bg__glow"></i></div>
@@ -93,6 +93,11 @@
         <h2 class="lab" id="fxTitle">Voice</h2>
         <div class="chips" id="fxChips" role="radiogroup" aria-label="Voice effect"></div>
         <p class="note" id="fxNote"></p>
+        <div class="pitch">
+          <div class="vol__head"><label for="pitch" class="lab">Pitch</label><span><output class="mono" id="pitchOut" for="pitch">0</output> <button class="link mono" id="pitchReset" type="button">Reset</button></span></div>
+          <input class="mid" type="range" id="pitch" min="-12" max="12" step="1" value="0" aria-describedby="pitchOut">
+          <div class="pitch__ends mono" aria-hidden="true"><span>Deeper</span><span>Higher</span></div>
+        </div>
       </section>
 
       <section class="card" aria-labelledby="sfxTitle">
@@ -180,10 +185,42 @@
   </div>
 </section>
 
+<!-- ================= make-a-sound-button sheet ================= -->
+<section class="sheet" id="makeSheet" role="dialog" aria-modal="true" aria-labelledby="makeTitle" hidden tabindex="-1">
+  <div class="grab" aria-hidden="true"></div>
+  <div class="sheet__head"><h2 id="makeTitle">Make a sound button</h2><button class="chip icon" data-close type="button" aria-label="Close">&times;</button></div>
+  <div class="sheet__body">
+    <p class="mk__lead">Say your line (up to 4 seconds). The speaker stays quiet while you record.</p>
+    <button class="mk__rec" id="mkRec" type="button"><i aria-hidden="true"></i><span id="mkRecLabel">Tap to record</span></button>
+    <canvas class="rec__wave" id="mkWave" aria-hidden="true"></canvas>
+    <div class="mk__step" id="mkStep2" hidden>
+      <h3>Voice</h3>
+      <div class="chips chips--sm" id="mkFx" role="radiogroup" aria-label="Voice for this button"></div>
+      <button type="button" role="switch" class="tog" id="mkAngry" aria-checked="true"><span><b>Angry punch</b><small>Grit, hot compression and bite. Hits the loud words hardest</small></span><i class="sw" aria-hidden="true"></i></button>
+      <div class="pitch">
+        <div class="vol__head"><label for="mkPitch" class="lab">Pitch</label><output class="mono" id="mkPitchOut" for="mkPitch">0</output></div>
+        <input class="mid" type="range" id="mkPitch" min="-12" max="12" step="1" value="0">
+      </div>
+      <div class="sel"><label for="mkName">Button name</label><input id="mkName" type="text" maxlength="16" autocomplete="off" placeholder="e.g. Tabelclat"></div>
+      <div class="mk__row">
+        <button class="qbtn" id="mkPreview" type="button">Preview</button>
+        <button class="qbtn mk__save" id="mkSave" type="button">Save button</button>
+      </div>
+    </div>
+    <p class="fine">Saved only on this device. Long-press a button you made to delete it.</p>
+  </div>
+</section>
+
+<section class="sheet" id="delSheet" role="dialog" aria-modal="true" aria-labelledby="delTitle" hidden tabindex="-1">
+  <div class="grab" aria-hidden="true"></div>
+  <div class="sheet__head"><h2 id="delTitle">Delete &ldquo;<span id="delName"></span>&rdquo;?</h2><button class="chip icon" data-close type="button" aria-label="Close">&times;</button></div>
+  <div class="sheet__body"><div class="mk__row"><button class="qbtn" data-close type="button">Keep it</button><button class="qbtn mk__del" id="delYes" type="button">Delete</button></div></div>
+</section>
+
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <noscript><p class="ns">The mic needs JavaScript.</p></noscript>
-<script type="module" src="/mic/mic.js?v=0b9c41ebe2"></script>
+<script type="module" src="/mic/mic.js?v=d51511fa7b"></script>
 <script type="module" src="/assets/chrome.js?v=68c7b7c9b1"></script>
 </body>
 </html>

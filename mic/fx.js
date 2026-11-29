@@ -18,7 +18,7 @@ export const EFFECTS = [
   { id: 'chipmunk',   name: 'Chipmunk',    group: 'Classic',   hint: 'High and squeaky' },
   { id: 'radio',      name: 'Radio',       group: 'Classic',   hint: 'Walkie-talkie crackle' },
   { id: 'stadium',    name: 'Stadium',     group: 'Classic',   hint: 'Big-room echo' },
-  { id: 'robot',      name: 'Robot',       group: 'Classic',   hint: 'Machine voice' },
+  { id: 'robot',      name: 'Robot',       group: 'Classic',   hint: 'Big, deep machine' },
   { id: 'announcer',  name: 'Announcer',   group: 'Classic',   hint: 'Radio-host voice' },
   { id: 'monster',    name: 'Monster',     group: 'Creatures', hint: 'Huge and growly' },
   { id: 'alien',      name: 'Alien',       group: 'Creatures', hint: 'Wobbly sci-fi' },
@@ -81,18 +81,18 @@ function builder(ctx) {
 // offset by half a window, so the jump at the end of each ramp is never heard.
 const PITCH_WIN = 0.1; // seconds per sawtooth cycle
 
-function sawBuffer(ctx, up) {
-  return cached(ctx, 'saw' + (up ? 'U' : 'D'), () => {
-    const len = Math.round(PITCH_WIN * ctx.sampleRate);
+function sawBuffer(ctx, up, win = PITCH_WIN) {
+  return cached(ctx, 'saw' + (up ? 'U' : 'D') + win, () => {
+    const len = Math.round(win * ctx.sampleRate);
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const p = buf.getChannelData(0);
     for (let i = 0; i < len; i++) p[i] = up ? 1 - i / len : i / len;
     return buf;
   });
 }
-function fadeBuffer(ctx) {
-  return cached(ctx, 'fade', () => {
-    const len = Math.round(PITCH_WIN * ctx.sampleRate);
+function fadeBuffer(ctx, win = PITCH_WIN) {
+  return cached(ctx, 'fade' + win, () => {
+    const len = Math.round(win * ctx.sampleRate);
     const half = len / 2;
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const p = buf.getChannelData(0);
@@ -249,24 +249,26 @@ const BUILD = {
     b.chain(ps.output, tame, out);
     return { input: ps.input, output: out, latencyMs: ps.latencyMs };
   },
+  // Radio, Space radio, Robot and Cyborg shift pitch too, so they sound like
+  // someone else and not just like you through a filter.
   radio(b) {
     const { ctx } = b;
-    const input = b.gain(1);
+    const ps = pitchShifter(b, 3);                // lighter walkie-talkie voice
     const hp1 = b.biquad('highpass', 400, 0.707), hp2 = b.biquad('highpass', 400, 0.707);
     const honk = b.biquad('peaking', 1700, 1.1, 4);
     const lp1 = b.biquad('lowpass', 3000, 0.707), lp2 = b.biquad('lowpass', 3000, 0.707);
     const drive = b.gain(2.6);
     const shaper = b.keep(ctx.createWaveShaper());
     shaper.curve = softClipCurve(ctx, 2); shaper.oversample = '2x';
-    const output = b.gain(0.44);
-    b.chain(input, hp1, hp2, honk, lp1, lp2, drive, shaper, output);
+    const output = b.gain(TRIM.radio);
+    b.chain(ps.output, hp1, hp2, honk, lp1, lp2, drive, shaper, output);
     // barely-there hiss (about -56 dBFS)
     const hiss = b.source(noiseBuffer(ctx));
     const hissBand = b.biquad('bandpass', 4000, 0.6);
     const hissGain = b.gain(0.0016);
     b.chain(hiss, hissBand, hissGain, output);
     hiss.start(ctx.currentTime);
-    return { input, output, latencyMs: 0 };
+    return { input: ps.input, output, latencyMs: ps.latencyMs };
   },
   stadium(b) {
     const { ctx } = b;
@@ -284,7 +286,8 @@ const BUILD = {
   },
   robot(b) {
     const { ctx } = b;
-    const input = b.gain(1);
+    const ps = pitchShifter(b, -5);               // deeper, bigger machine
+    const input = ps.output;
     const ring = b.gain(0);                       // gain driven by the carrier = ring mod
     const carrier = b.osc('sine', 60);
     carrier.connect(ring.gain);
@@ -298,13 +301,13 @@ const BUILD = {
     const combWet = b.gain(0.6);
     sum.connect(comb); comb.connect(fb); fb.connect(comb); comb.connect(combWet);
     // soft limiter: comb resonances can spike, so round them off below 0.92
-    const pre = b.gain(1.2);
+    const pre = b.gain(1.2 * TRIM.robot);
     const clip = b.keep(ctx.createWaveShaper());
     clip.curve = softClipCurve(ctx, 1.5, 0.92); clip.oversample = '2x';
     const output = b.gain(1);
     sum.connect(pre); combWet.connect(pre); pre.connect(clip); clip.connect(output);
     carrier.start(ctx.currentTime);
-    return { input, output, latencyMs: 0 };
+    return { input: ps.input, output, latencyMs: ps.latencyMs };
   },
   announcer(b) {
     const { ctx } = b;
@@ -389,7 +392,7 @@ const BUILD = {
     return { input: ps.input, output: out, latencyMs: ps.latencyMs };
   },
   cyborg(b) {
-    const ps = pitchShifter(b, -3);
+    const ps = pitchShifter(b, -6);
     const metal = comb(b, 0.006, 0.5, 0.45);
     const clarity = b.biquad('peaking', 2500, 1, 2);
     const trim = b.gain(TRIM.cyborg), lim = limiter(b), out = b.gain(1);
@@ -399,19 +402,19 @@ const BUILD = {
   },
   spaceradio(b) {
     const { ctx } = b;
-    const input = b.gain(1);
+    const ps = pitchShifter(b, 2);
     const hp1 = b.biquad('highpass', 500, 0.707), hp2 = b.biquad('highpass', 500, 0.707);
     const lp1 = b.biquad('lowpass', 2800, 0.707), lp2 = b.biquad('lowpass', 2800, 0.707);
     const mid = b.biquad('peaking', 1400, 1, 3);
     const drive = b.gain(3), sat = shaper(b, softClipCurve(ctx, 2.2));
     const output = b.gain(TRIM.spaceradio);
-    b.chain(input, hp1, hp2, mid, lp1, lp2, drive, sat, output);
+    b.chain(ps.output, hp1, hp2, mid, lp1, lp2, drive, sat, output);
     // quiet static bed (about -46 dBFS), band-limited like the voice
     const hiss = b.source(noiseBuffer(ctx));
     const band = b.biquad('bandpass', 1800, 0.8), hissGain = b.gain(0.006);
     b.chain(hiss, band, hissGain, output);
     hiss.start(ctx.currentTime);
-    return { input, output, latencyMs: 0 };
+    return { input: ps.input, output, latencyMs: ps.latencyMs };
   },
   // ---- Silly ----
   helium(b) {
@@ -497,7 +500,7 @@ const BUILD = {
 
 // Output trims that match each new voice's loudness to Natural (measured).
 const TRIM = {
-  monster: 0.75, alien: 1.32, ghost: 1.6, darklord: 0.48, cyborg: 0.85, spaceradio: 0.39,
+  radio: 0.41, robot: 0.82, monster: 0.75, alien: 1.32, ghost: 1.6, darklord: 0.48, cyborg: 1.05, spaceradio: 0.36,
   helium: 1.22, kid: 1.1, oldman: 1.4, duck: 1.55, soundsystem: 0.58, selecta: 0.92,
 };
 
@@ -514,6 +517,101 @@ export function createEffect(ctx, id) {
     input: fx.input,
     output: fx.output,
     latencyMs: fx.latencyMs,
+    dispose() { if (disposed) return; disposed = true; b.dispose(); },
+  };
+}
+
+// ---- live pitch control (use on top of any effect) ---------------------------
+//   const fx = createEffect(ctx, 'robot');
+//   const pitch = createPitch(ctx);
+//   mic.connect(fx.input); fx.output.connect(pitch.input); pitch.output.connect(rest);
+//   slider.oninput = () => pitch.setSemitones(+slider.value);   // -12..+12, live
+//   total delay = fx.latencyMs + pitch.latencyMs
+//
+// One Jungle shifter whose two delay lines follow a rising sawtooth:
+//   delay(t) = base + g * saw(t),  saw: 0 -> 1 every LIVE_WIN seconds
+// g > 0 (base 0) bends the pitch down, g < 0 (base = -g) bends it up, and the
+// pitch ratio is 1 - g / LIVE_WIN. Both g and base glide over ~50 ms with the
+// same time constant, so changes (even from up to down) are smooth and the delay
+// never goes negative: no clicks, no node rebuilds. At 0 a zero-latency dry path
+// is crossfaded in instead, so an untouched slider adds no delay at all.
+const LIVE_WIN = 0.07;   // shorter window than the presets: max ~35 ms delay at +12
+const LIVE_TAU = 0.015;  // glide time constant: a change is ~96% done in 50 ms
+
+// Loudness trim for the wet path. Near 0 semitones the two crossfaded lines are
+// almost in phase and partly cancel (about -1.5 dB at +-1); further out they
+// average out. Measured over voices from 92 to 233 Hz, interpolated by |n|.
+function liveTrim(n) {
+  const a = Math.min(12, Math.abs(n));
+  const T = [[0, 1.19], [1, 1.19], [2, 1.12], [3, 1.03], [4, 1.03], [12, 1]];
+  for (let i = 1; i < T.length; i++) {
+    if (a <= T[i][0]) { const [x0, y0] = T[i - 1], [x1, y1] = T[i]; return y0 + (y1 - y0) * (a - x0) / (x1 - x0); }
+  }
+  return 1;
+}
+
+export function createPitch(ctx) {
+  const b = builder(ctx);
+  const input = b.gain(1), output = b.gain(1);
+  const dry = b.gain(1), wet = b.gain(0), trim = b.gain(1);
+  input.connect(dry); dry.connect(output);
+  const lim = limiter(b);
+  wet.connect(trim); trim.connect(lim); lim.connect(output);
+  const lines = [];
+  const t0 = ctx.currentTime + 0.02;
+  for (let k = 0; k < 2; k++) {
+    const mod = b.source(sawBuffer(ctx, false, LIVE_WIN));   // rising 0 -> 1
+    const depth = b.gain(0);
+    const dl = b.delay(0, 0.2);
+    mod.connect(depth); depth.connect(dl.delayTime);
+    const fade = b.source(fadeBuffer(ctx, LIVE_WIN));
+    const mix = b.gain(0);
+    fade.connect(mix.gain);
+    input.connect(dl); dl.connect(mix); mix.connect(wet);
+    const start = t0 + k * LIVE_WIN / 2;
+    mod.start(start); fade.start(start);
+    lines.push({ depth: depth.gain, base: dl.delayTime });
+  }
+
+  let semis = 0, disposed = false;
+  const g = (n) => (1 - Math.pow(2, n / 12)) * LIVE_WIN;
+  // Every change glides with setTargetAtTime (no cancelScheduledValues: that
+  // makes Chrome glitch when it cuts a running ramp). All params share one time
+  // constant, so g and base move in lockstep and the delay never goes negative.
+  function glide(p, v, t, jump) {
+    if (jump) p.setValueAtTime(v, t);
+    else p.setTargetAtTime(v, t, LIVE_TAU);
+  }
+  let zeroSince = -Infinity; // when the dry path last took over
+
+  function setSemitones(n) {
+    if (disposed) return;
+    n = Number(n);
+    if (!Number.isFinite(n)) return;
+    n = Math.max(-12, Math.min(12, n));
+    if (Math.abs(n) < 0.05) n = 0;
+    if (n === semis) return;
+    const t = ctx.currentTime, was = semis;
+    semis = n;
+    if (n === 0) {
+      // crossfade back to the dry path; the shifter keeps its last setting
+      glide(dry.gain, 1, t); glide(wet.gain, 0, t);
+      zeroSince = t;
+      return;
+    }
+    // From 0 the wet path is silent, so the shifter can jump to its setting.
+    const jump = was === 0 && t - zeroSince > 0.25;
+    const gv = g(n);
+    for (const L of lines) { glide(L.depth, gv, t, jump); glide(L.base, Math.max(0, -gv), t, jump); }
+    glide(trim.gain, liveTrim(n), t, jump);
+    if (was === 0) { glide(dry.gain, 0, t); glide(wet.gain, 1, t); }
+  }
+
+  return {
+    input, output, setSemitones,
+    get semitones() { return semis; },
+    // average delay of the shifter (|g| / 2); 0 on the dry path
+    get latencyMs() { return semis === 0 ? 0 : Math.round(Math.abs(g(semis)) / 2 * 1000); },
     dispose() { if (disposed) return; disposed = true; b.dispose(); },
   };
 }
