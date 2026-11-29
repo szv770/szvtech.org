@@ -16,7 +16,7 @@ to re-explain it.
   Chabad.org zmanim, bedside mode). New tool pages follow that model: do one
   job beautifully, mobile-first, with personality.
 - **Private.** Every page is `noindex` (meta tag + `X-Robots-Tag` header in
-  `vercel.json`). No SEO, no analytics, no sharing widgets.
+  `vercel.json`, applied by `worker/index.js`). No SEO, no analytics, no sharing widgets.
 
 ## 2. How the owner likes to work (important)
 
@@ -55,7 +55,7 @@ to re-explain it.
 | `/luach/`, `/zmanim/` | Jewish calendar and all-zmanim view (share `szv-time-loc` with /time) | Tools grid (from `assets/tools.js`) |
 | `/net/` | Network lab: IP/location from headers (`/api/ip`), live ping, DNS-over-HTTPS lookup, device info. **Speed test is parked** (`api/_speed.js`, `net/SPEED.md`) to save Vercel bandwidth | Tools grid (from `assets/tools.js`) |
 | `/mic/` | Phone as a live mic for a Bluetooth speaker: stay-on or hold-to-talk, volume, 5-band EQ, voice effects (`fx.js`), sound buttons (`sfx.js`), squeal guard + delay test (`howl.js`, tested in `mic/howl.test.mjs`), self-test recorder. Native Web Audio only (no worklets) for Chrome/Firefox/Safari | Tools grid (featured, from `assets/tools.js`) |
-| `/api/ip` | Visitor IP + Cloudflare/Vercel location headers, no-store, nothing logged | used by /net |
+| `/api/ip` | Visitor IP + Cloudflare location (`request.cf`, passed as `cf-*` headers by the Worker), no-store, nothing logged | used by /net |
 | `/404.html` | Animated particle 404 with a hidden mini-game | any bad URL |
 | `/api/now` | Server time JSON (no-store) for clock sync | used by /time |
 | `/api/zmanim` | Validated Chabad.org zmanim RSS → JSON (`zip` or `cityid`, `date`, `days`) | used by /time |
@@ -64,16 +64,30 @@ Hidden pages (`hack`, `more`, `contact`, `sys`) are **never linked visibly**;
 discovery is part of the fun. New tool pages may be in the open (nav/menu) or
 hidden — ask the owner which. Public tools are one line in `assets/tools.js` (`live: true` puts them on the homepage).
 
-- **Unfinished pages** are parked in `.wip/<name>/` (not deployed via
-  `.vercelignore`, skipped by smoke test + cache-bust). Resume with
+- **Unfinished pages** are parked in `.wip/<name>/` (never uploaded, via
+  `.assetsignore`; skipped by smoke test + cache-bust). Resume with
   `git mv .wip/<name> <name>`. See `.wip/README.md`.
 
 ## 4. Stack & conventions
 
-- **Static files on Vercel, no build step.** HTML/CSS/JS served as-is.
-  Zero-config Node functions: `api/<name>.js` with `export default function
-  handler(req, res)` (plain Node `res.setHeader/statusCode/end`, ES modules,
-  no dependencies, Node 18+ global `fetch`).
+- **Hosted on Cloudflare Workers** (worker `szvtech-org`, static assets + one
+  small Worker), **no build step**. HTML/CSS/JS served as-is. Cloudflare
+  auto-deploys every push to `main` using `wrangler.jsonc`.
+  - `worker/index.js` runs first for every request: site headers + rewrites
+    from `vercel.json` (kept as the single rules file; the devserver reads it
+    too), then `/api/*`, then the static files (`404.html` for misses).
+  - API functions stay Vercel/Node style: `api/<name>.js` with `export default
+    function handler(req, res)` (`res.setHeader/statusCode/end`, ES modules, no
+    dependencies, global `fetch`). The Worker runs them through a small req/res
+    shim. **A new endpoint = the file + one line in `API` in
+    `worker/index.js`** (`worker/worker.test.mjs` fails if you forget).
+  - Workers-only limits: `fetch` supports `redirect: 'follow' | 'manual'`
+    (not `'error'`); no `fs`/sockets; `node:crypto`/`Buffer` work
+    (`nodejs_compat`). Secrets (`DATABASE_URL`, Notes/Links PIN) live in the
+    Cloudflare dashboard as **Secrets** and reach `process.env`.
+  - `.assetsignore` keeps private files off the web (`api/`, `worker/`,
+    `tools/`, `docs/`, `.wip/`, `*.md`, tests, configs). Add to it when you add
+    such files.
 - **CDN libraries only, pinned to exact versions** (cdnjs or jsdelivr), e.g.
   `three@0.160.0` via importmap, `gsap/3.12.5`, `lenis@1.1.13`. No npm installs
   for the site.
@@ -150,7 +164,7 @@ When building a new page, do all of this:
   `time/zmanim.js` is the offline fallback calibrated to Chabad.org rounding.
   Use Chabad terms (Alos, Netz, Sof Zman Shema, Shkiah, Tzeis, Shabbos…).
 - Add unit tests for logic; API tests live in `api/_<name>.test.mjs` (the `_`
-  keeps Vercel from deploying them).
+  keeps them from ever being routed as endpoints).
 
 ## 7. Safety rules
 
@@ -185,7 +199,7 @@ When building a new page, do all of this:
 - Test real touch (CDP touch events with jitter, long-press, swipe vs scroll),
   theme switching (`?theme=lime`, `SZVTheme.set()`), and keyboard focus.
 - Unit tests: `node time/zmanim.test.mjs`, `node api/_zmanim.test.mjs`,
-  `node api/_now.test.mjs` (+ any new ones). All must pass.
+  `node api/_now.test.mjs`, `node worker/worker.test.mjs` (+ any new ones). All must pass.
 - Report honestly: emulation ≠ the owner's real phone.
 
 ## 9. Shipping
@@ -195,13 +209,16 @@ When building a new page, do all of this:
 - Before committing: cache-bust, smoke test, unit tests. Never commit
   screenshots, scratch scripts, or half-finished agent output.
 - Open a PR (body: what changed + how it was tested), and when the owner wants
-  it live, **merge with a merge commit**. Vercel auto-deploys `main` to
+  it live, **merge with a merge commit**. Cloudflare auto-deploys `main` to
   production in ~1 minute.
-- **Verify live** with curl against `https://www.szvtech.org/<page>/`
-  (Cloudflare is in front): check the page returns 200 and serves the **new
-  `?v=` hashes**; fetch a changed asset to confirm its content.
-- Vercel is the host. Cloudflare Workers/Pages builds were disconnected —
-  ignore any Cloudflare build ideas.
+- **Verify live** with curl against `https://szvtech.org/<page>/` (and `www.`
+  once its custom domain is attached): check the page returns 200 and serves
+  the **new `?v=` hashes**; fetch a changed asset to confirm its content; check
+  `/api/now` returns `"s":"cloudflare"`.
+- Cloudflare is the host. The old Vercel project is no longer used (its team
+  was blocked for usage). Test in the real Workers runtime with
+  `npx wrangler dev` (install wrangler in the scratchpad, not the repo; delete
+  the `.wrangler/` folder it creates).
 - A stop hook expects work to be committed and pushed at the end of a session.
 
 ## 10. Gotchas learned

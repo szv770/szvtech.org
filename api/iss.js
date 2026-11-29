@@ -57,7 +57,7 @@ async function fetchSource(src) {
   try {
     res = await fetch(src.url, {
       headers: { 'User-Agent': USER_AGENT, Accept: 'text/plain' },
-      redirect: 'error',
+      redirect: 'manual', // 'error' isn't supported on Cloudflare Workers; any 3xx fails the status check below
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (e) {

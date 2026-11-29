@@ -6,7 +6,7 @@ Claude Code session.
 | file | what it does |
 | --- | --- |
 | `cache-bust.py` | Stamps every local CSS/JS URL (and local ES-module imports inside JS) with `?v=<content hash>`. **Run before every commit that touches CSS/JS:** `python3 tools/cache-bust.py`. Idempotent. |
-| `devserver.mjs` | Local stand-in for Vercel: static files + `api/*.js` functions + `vercel.json` rewrites/headers + `404.html`. |
+| `devserver.mjs` | Quick local stand-in for production (Cloudflare Worker; for the real runtime use `npx wrangler dev`): static files + `api/*.js` functions + `vercel.json` rewrites/headers + `404.html`. |
 | `browser-harness.cjs` | `launch(contextOptions)` for Playwright in the cloud sandbox. Routes every external `https://` request through `curl` (the sandbox Chromium does not trust the proxy CA), cached in `$TMPDIR/szvtech-harness-cache`. |
 | `smoke.cjs` | Loads every page on phone (390x844 touch), phone + reduced motion, and desktop (1440x900). Fails on page errors, failing local requests, horizontal overflow, or a page that doesn't load `/assets/theme.js`. |
 
