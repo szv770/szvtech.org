@@ -1,8 +1,8 @@
 /* /mic — UI controller. The audio lives in engine.js; effects in fx.js;
    sound buttons in sfx.js; squeal + delay maths in howl.js (unit-tested). */
 
-import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure } from '/mic/engine.js?v=0a9ad08032';
-import { EFFECTS } from '/mic/fx.js?v=311af16924';
+import { MicEngine, EQ_BANDS, EQ_PRESETS, supported, outputMode, hasOutputChooser, isSecure, isAndroid } from '/mic/engine.js?v=9bd3d4eea3';
+import { EFFECTS } from '/mic/fx.js?v=e521fc5053';
 import { SOUNDS, TEST_ID } from '/mic/sfx.js?v=bd6931399e';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -14,12 +14,17 @@ const KEY = 'szv-mic';
 const DEF = {
   mode: 'on', boost: 9, eq: [0, 0, 0, 0, 0], eqPreset: 'flat', effect: 'none',
   ns: false, aec: false, agc: false, lowCut: true, leveler: true, guard: true, wake: true,
-  input: '', output: '', lastDelay: 0,
+  input: '', output: '', lastDelay: 0, echo: 'normal',
 };
 let S = { ...DEF };
 try { const j = JSON.parse(localStorage.getItem(KEY) || 'null'); if (j && typeof j === 'object') S = { ...DEF, ...j }; } catch {}
 if (!Array.isArray(S.eq) || S.eq.length !== 5) S.eq = [...DEF.eq];
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
+if (!['off', 'normal', 'strong'].includes(S.echo)) S.echo = 'normal';
+// Android: a remembered call-style output ("Speakerphone") kept forcing itself on every visit
+// and hid the Bluetooth speaker. Never remember it there.
+const ANDROID = isAndroid();
+if (ANDROID && S.output) { S.output = ''; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(ANDROID ? { ...S, output: '' } : S)); } catch {} };
 
 const engine = new MicEngine(S);
 const st = { open: false, muted: false, held: false, starting: false };
@@ -169,7 +174,15 @@ boost.addEventListener('change', save);
 
 /* ---------- voice effects ---------- */
 const fxBox = $('#fxChips'), fxNote = $('#fxNote');
-fxBox.innerHTML = EFFECTS.map((f) => `<button type="button" role="radio" class="fx" data-id="${esc(f.id)}" aria-checked="false"><b>${esc(f.name)}</b><span>${esc(f.hint || '')}</span></button>`).join('');
+{
+  let lastGroup = null, html = '';
+  const grouped = EFFECTS.some((f) => f.group);
+  for (const f of EFFECTS) {
+    if (grouped && f.group !== lastGroup) { lastGroup = f.group; html += `<span class="fxgroup" aria-hidden="true">${esc(f.group || '')}</span>`; }
+    html += `<button type="button" role="radio" class="fx" data-id="${esc(f.id)}" aria-checked="false"><b>${esc(f.name)}</b><span>${esc(f.hint || '')}</span></button>`;
+  }
+  fxBox.innerHTML = html;
+}
 function setFx(id) {
   if (!EFFECTS.some((f) => f.id === id)) id = 'none';
   S.effect = id; save();
@@ -248,7 +261,7 @@ $('#eqReset').addEventListener('click', () => setPreset('flat'));
 const TOGGLES = [
   { k: 'guard',   name: 'Squeal guard',     tip: 'Hears feedback starting and cuts that pitch' },
   { k: 'ns',      name: 'Noise reduction',  tip: 'Quiets fans, traffic and crowd. Slightly less natural', reopen: true },
-  { k: 'aec',     name: 'Echo control',     tip: 'Phone-call processing. Fights echo, but can sound thinner', reopen: true },
+  { k: 'aec',     name: 'Phone echo cancel', tip: ANDROID ? 'Call-mode processing. On Android it can pull sound off Bluetooth or sound like a phone call. Use Echo killer instead' : 'The phone’s call-style echo cancelling. Can sound thinner; Echo killer is usually better', reopen: true },
   { k: 'agc',     name: 'Auto volume',      tip: 'The phone evens out your level for you', reopen: true },
   { k: 'leveler', name: 'Leveler',          tip: 'Keeps loud and soft words even, stops blasts' },
   { k: 'lowCut',  name: 'Rumble filter',    tip: 'Removes handling noise, wind and boom' },
@@ -268,6 +281,26 @@ togBox.addEventListener('click', async (e) => {
     else engine.set({ [t.k]: S[t.k] });
   } else engine.set({ [t.k]: S[t.k] });
 });
+
+/* ---------- echo killer ---------- */
+const echoSeg = $('#echoSeg'), echoState = $('#echoState');
+function setEcho(m) {
+  S.echo = ['off', 'normal', 'strong'].includes(m) ? m : 'normal'; save();
+  echoSeg.dataset.v = S.echo;
+  echoSeg.querySelectorAll('.mode__opt').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.echo === S.echo)));
+  engine.set({ echo: S.echo });
+  paintEcho(null);
+}
+echoSeg.addEventListener('click', (e) => { const b = e.target.closest('.mode__opt'); if (b) { setEcho(b.dataset.echo); buzz(6); } });
+function paintEcho(d) {
+  echoState.classList.remove('is-cut');
+  if (S.echo === 'off') { echoState.textContent = 'Off'; return; }
+  if (!st.open || !d) { echoState.textContent = S.echo === 'strong' ? 'Strong · ready' : 'Ready'; return; }
+  if (!d.delayMs) { echoState.textContent = 'Learning your speaker…'; return; }
+  if (d.cutting) { echoState.textContent = `Cutting echo · ${d.delayMs} ms`; echoState.classList.add('is-cut'); return; }
+  echoState.textContent = `Locked on · ${d.delayMs} ms`;
+}
+engine.addEventListener('echo', (e) => paintEcho(e.detail));
 
 /* ---------- squeal guard readout ---------- */
 let guardT = 0;
@@ -542,9 +575,9 @@ async function paintSpeaker() {
   }
   outCache = await engine.outputs();
   const cur = S.output && outCache.list.find((d) => d.id === S.output);
-  const label = cur ? (cur.label || 'Chosen speaker') : (outCache.def || 'System default');
+  const label = cur ? (cur.label || 'Chosen speaker') : ANDROID ? 'Bluetooth / connected speaker' : (outCache.def || 'System default');
   spkName.textContent = label;
-  spkIcon.innerHTML = OUT_ICONS[kindOf(label)];
+  spkIcon.innerHTML = OUT_ICONS[!cur && ANDROID ? 'bt' : kindOf(label)];
 }
 function renderOutputs() {
   const mode = outputMode();
@@ -555,14 +588,18 @@ function renderOutputs() {
     spkNote.innerHTML = '<p>On this phone the browser can&rsquo;t pick the speaker. <b>Your phone decides:</b> sound goes to the connected Bluetooth speaker, or to the phone speaker when nothing is connected.</p>' + phoneTip;
     return;
   }
-  const rows = [{ id: '', label: outCache.def ? `System default` : 'System default', sub: outCache.def || 'Follows your device settings' }]
-    .concat(outCache.list.map((d, i) => ({ id: d.id, label: d.label || `Speaker ${i + 1}`, sub: '' })));
+  const rows = ANDROID
+    ? [{ id: '', label: 'Bluetooth / connected speaker', sub: 'Normal sound. Pick this to get back to Bluetooth', kind: 'bt' }]
+        .concat(outCache.list.map((d, i) => ({ id: d.id, label: d.label || `Output ${i + 1}`, sub: 'Call-style output (can sound like a phone call)' })))
+    : [{ id: '', label: 'System default', sub: outCache.def || 'Follows your device settings' }]
+        .concat(outCache.list.map((d, i) => ({ id: d.id, label: d.label || `Speaker ${i + 1}`, sub: '' })));
   const noNames = outCache.list.length && outCache.list.every((d) => !d.label);
   outsBox.innerHTML = rows.map((r) => {
-    const k = r.id ? kindOf(r.label) : kindOf(outCache.def);
+    const k = r.kind || (r.id ? kindOf(r.label) : kindOf(outCache.def));
     return `<button type="button" role="radio" class="out" data-id="${esc(r.id)}" aria-checked="${String((S.output || '') === r.id)}"><span class="out__i">${OUT_ICONS[k]}</span><span class="out__t"><b>${esc(r.label)}</b>${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span><i class="out__ck" aria-hidden="true"></i></button>`;
   }).join('');
-  if (!outCache.list.length) spkNote.innerHTML = (mode === 'context' ? '<p>The browser isn&rsquo;t listing other speakers here, so your device decides.</p>' : '') + phoneTip;
+  if (ANDROID) spkNote.innerHTML = '<p>Android only lists its <b>call outputs</b> here (phone, speakerphone, headset). Your Bluetooth music speaker is the top choice: it&rsquo;s wherever your phone normally plays sound.</p>';
+  else if (!outCache.list.length) spkNote.innerHTML = (mode === 'context' ? '<p>The browser isn&rsquo;t listing other speakers here, so your device decides.</p>' : '') + phoneTip;
   else if (noNames || !st.open) spkNote.innerHTML = '<p>Speaker names show after you allow the microphone once (tap <b>Go live</b>).</p>';
   else spkNote.innerHTML = '<p>Don&rsquo;t see your Bluetooth speaker? Connect it in your phone or computer&rsquo;s Bluetooth settings first. It appears here by itself.</p>';
 }
@@ -570,7 +607,9 @@ spkBtn.addEventListener('click', async () => { await paintSpeaker(); renderOutpu
 async function pickOutput(id, row) {
   if (row) row.classList.add('is-busy');
   try {
-    await engine.setOutput(id);
+    // back to normal output: on Android (and if a plain reset fails) rebuild the audio from scratch
+    if (!id && (ANDROID || S.output)) await engine.rebuild();
+    else await engine.setOutput(id);
     S.output = id; save();
     await paintSpeaker(); renderOutputs();
     buzz(8);
@@ -604,7 +643,7 @@ $('#resetAll').addEventListener('click', async () => {
 /* ---------- boot ---------- */
 function init() {
   boost.value = S.boost; setBoost(S.boost);
-  setFx(S.effect); paintEq(); engine.set({ eq: [...S.eq] }); paintToggles(); paintGuard(); setMode(S.mode); showLatency();
+  setFx(S.effect); setEcho(S.echo); paintEq(); engine.set({ eq: [...S.eq] }); paintToggles(); paintGuard(); setMode(S.mode); showLatency();
 }
 document.querySelectorAll('.card').forEach((c, i) => c.style.setProperty('--i', i));
 init();
