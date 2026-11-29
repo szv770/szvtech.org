@@ -23,10 +23,11 @@ import hashlib, pathlib, re, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKIP_DIRS = {'node_modules', '.git', '.wip'}
 REF = re.compile(r'(?P<attr>src|href)="(?P<path>(?!https?:|//|data:|#)[^"?#]+\.(?:js|css))(?:\?v=[0-9a-f]+)?"')
+# (also audioWorklet.addModule('/x.js'))
 # local module specifiers: '/x.js', './x.js', '../x.mjs' (bare and https: specifiers are left alone)
 SPEC = r'(?P<q>[\'"])(?P<path>(?:/|\.\.?/)[^\'"?#\s]+\.m?js)(?:\?v=[0-9a-f]+)?(?P=q)'
 IMPORT = re.compile(
-    r'(?P<lead>\bfrom\s*|\bimport\s*\(\s*|(?<![.\w$])import\s+)' + SPEC
+    r'(?P<lead>\bfrom\s*|\bimport\s*\(\s*|\baddModule\s*\(\s*|(?<![.\w$])import\s+)' + SPEC
 )
 
 

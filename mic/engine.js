@@ -120,6 +120,7 @@ export class MicEngine extends EventTarget {
     this.fbuf = new Float32Array(this.spec.frequencyBinCount);
 
     ctx.addEventListener?.('statechange', () => this.emit('state', ctx.state));
+    this.loadEchoWorklet(ctx);
     this.apply();
     if (this.s.output && outputMode() !== 'none') this.setOutput(this.s.output).catch(() => { this.s.output = ''; });
     return ctx;
@@ -322,13 +323,46 @@ export class MicEngine extends EventTarget {
     this.timer = setInterval(() => this.watch(), 40);
     this.etimer = setInterval(() => this.echoTick(), 10);
   }
+  /** Spectral echo suppressor on the audio thread (cuts echo even while you talk).
+   *  Falls back to the simpler EchoGuard gate if the browser can't run worklets. */
+  async loadEchoWorklet(ctx) {
+    this.echoNode = null;
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
+    try {
+      await ctx.audioWorklet.addModule('/mic/echo-worklet.js?v=548eed11d0');
+      if (this.ctx !== ctx) return;                       // rebuilt meanwhile
+      const node = new AudioWorkletNode(ctx, 'szv-echo', {
+        numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [1],
+        channelCount: 1, channelCountMode: 'explicit', channelInterpretation: 'speakers',
+      });
+      // the reference (what goes to the speaker) needs a delay to close the loop legally
+      const refDelay = ctx.createDelay(0.1); refDelay.delayTime.value = 128 / ctx.sampleRate;
+      this.master.connect(refDelay); refDelay.connect(node, 0, 1);
+      try { this.trim.disconnect(this.echoGate); } catch {}
+      this.trim.connect(node, 0, 0); node.connect(this.echoGate);
+      node.port.onmessage = (e) => this.onEchoStats(e.data);
+      this.echoNode = node; this.refDelay = refDelay;
+      const t = ctx.currentTime; this.echoGate.gain.cancelScheduledValues(t); this.echoGate.gain.setValueAtTime(1, t);
+      node.port.postMessage({ mode: this.s.echo || 'off' });
+      const known = this.s.lastDelay || (this.echo && this.echo.delayMs);
+      if (known) node.port.postMessage({ delayMs: Math.max(1, known - 128 / ctx.sampleRate * 1000) });
+    } catch (e) { console.warn('echo worklet unavailable, using the simple echo gate', e); }
+  }
+  onEchoStats(d) {
+    if (!d) return;
+    const now = performance.now();
+    if (d.cut > 0.15) this.lastCut = now;
+    this.emit('echo', { mode: this.s.echo || 'off', delayMs: d.delayMs ? Math.round(d.delayMs + 128 / this.ctx.sampleRate * 1000) : 0, cutting: now - (this.lastCut || 0) < 600, spectral: true });
+  }
   echoMode(m) {
+    this.s.echo = m;
+    if (this.echoNode) this.echoNode.port.postMessage({ mode: m });
     if (!this.echo) this.echo = new EchoGuard(m);
     else this.echo.setMode(m);
     if (m === 'off' && this.ctx) { const t = this.ctx.currentTime; this.echoGate.gain.cancelScheduledValues(t); this.echoGate.gain.setTargetAtTime(1, t, 0.02); }
   }
   echoTick() {
-    if (!this.live || !this.echo) return;
+    if (!this.live || !this.echo || this.echoNode) return;   // the worklet does the job when available
     const rms = (an, b) => { an.getFloatTimeDomainData(b); let s = 0; for (let i = 0; i < b.length; i++) s += b[i] * b[i]; return Math.sqrt(s / b.length); };
     const now = performance.now();
     const r = this.echo.push(rms(this.micAn, this.ebufM), rms(this.outAn, this.ebufO), now);
@@ -488,6 +522,7 @@ export class MicEngine extends EventTarget {
     this.setTalk(wasTalking && this.s.mode !== 'hold');
     const res = detectDelays(join(mic), join(rf), ctx.sampleRate, N);
     if (res.ok && this.echo) this.echo.setDelayMs(res.ms);
+    if (res.ok && this.echoNode) this.echoNode.port.postMessage({ delayMs: Math.max(1, res.ms - 128 / ctx.sampleRate * 1000) });
     return res;
   }
 
@@ -502,7 +537,7 @@ export class MicEngine extends EventTarget {
     if (this.effect) { try { this.effect.output.disconnect(); this.effect.dispose(); } catch {} this.effect = null; }
     if (this.sinkEl) { try { this.sinkEl.pause(); this.sinkEl.srcObject = null; } catch {} }
     this.sinkEl = null; this.sinkDest = null; this.viaEl = false;
-    this.ctx = null; this.notchHz = []; this.notchAt = 0;
+    this.ctx = null; this.notchHz = []; this.notchAt = 0; this.echoNode = null; this.refDelay = null;
     try { if (old.setSinkId) await old.setSinkId(''); } catch {}
     try { await old.close(); } catch {}
     this.s.output = '';
