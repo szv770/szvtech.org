@@ -23,8 +23,8 @@ const N = 512, HOP = 256, BINS = N / 2 + 1;
 
 const MODES = {
   off:    null,
-  normal: { beta: 1.6, floor: 0.07, nlp: 0.55 },
-  strong: { beta: 3.2, floor: 0.025, nlp: 0.32 },
+  normal: { beta: 1.1, floor: 0.16, nlp: 0.75 },
+  strong: { beta: 2.4, floor: 0.04, nlp: 0.45 },
 };
 const BAND_EDGES = [0, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000, 2320,
   2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 12000, 15500, 1e9];
@@ -75,16 +75,20 @@ export class EchoCore {
     this.band = new Uint8Array(BINS); this.nb = BAND_EDGES.length - 1;
     for (let k = 0; k < BINS; k++) { const hz = k * fs / N; let b = 0; while (hz >= BAND_EDGES[b + 1]) b++; this.band[k] = b; }
     this.kLo = Math.round(300 * N / fs); this.kHi = Math.min(BINS - 1, Math.round(4000 * N / fs));
-    this.Hb = new Float64Array(this.nb).fill(0.02);    // echo path gain per band (power); low until learned
+    this.Hb = new Float64Array(this.nb).fill(0.004);    // echo path gain per band (power); low until learned
     this.Sm = new Float64Array(BINS); this.G = new Float64Array(BINS).fill(1); this.Gs = new Float64Array(BINS);
     this.E = new Float64Array(BINS);
-    this.delay = 0; this.cand = 0; this.candHits = 0; this.sinceEst = 0;
+    this.delay = 0; this.cand = 0; this.candHits = 0; this.sinceEst = 0; this.locked = false;
+    // A real echo can't come back faster than this. Shorter "matches" are just the voice itself:
+    // the reference IS the mic, a few ms later, so their loudness lines up at tiny lags.
+    this.minLag = Math.ceil(0.06 * fs / HOP);
     this.stat = { frames: 0, cutFrames: 0, gainSum: 0 };
     this.setMode('normal');
   }
   setMode(m) { this.mode = MODES[m] ? m : 'off'; this.p = MODES[this.mode]; }
   /** delay of the echo relative to the reference this core sees, in ms */
-  setDelayMs(ms) { if (ms > 0) { this.delay = Math.max(1, Math.min(this.F - 3, Math.round(ms * this.fs / 1000 / HOP))); this.candHits = 3; } }
+  /** A measured delay (click test) is trusted and kept; the auto-search won't move it. */
+  setDelayMs(ms) { if (ms > 0) { this.delay = Math.max(this.minLag, Math.min(this.F - 3, Math.round(ms * this.fs / 1000 / HOP))); this.candHits = 3; this.locked = true; this.Hb.fill(0.004); } }
   get delayMs() { return this.delay ? Math.round(this.delay * HOP / this.fs * 1000) : 0; }
 
   /** Process one block (any length). mic/ref/out are Float32Arrays of equal length. */
@@ -174,9 +178,9 @@ export class EchoCore {
     if (xTot < 1e-6) return;                                  // speaker silent: nothing to learn
     for (let b = 0; b < nb; b++) {
       if (xb[b] < xTot * 1e-4) continue;
-      const r = Math.min(8, mb[b] / xb[b]);
+      const r = Math.min(2, mb[b] / xb[b]);
       const h = this.Hb[b];
-      this.Hb[b] = r < h ? h + 0.3 * (r - h) : h + 0.006 * (r - h);   // falls fast to echo-only, rises slowly
+      this.Hb[b] = r < h ? h + 0.3 * (r - h) : h + 0.004 * (r - h);   // falls fast to echo-only, rises slowly
     }
   }
 
@@ -187,18 +191,33 @@ export class EchoCore {
     let xm = 0, xv = 0; for (let t = 0; t < W + F; t++) xm += at(this.eX, t); xm /= W + F;
     for (let t = 0; t < W + F; t++) { const v = at(this.eX, t) - xm; xv += v * v; }
     if (xv / (W + F) < 9) return;                             // speaker level barely changing: nothing to learn
-    let best = 0, lag = 0;
+    if (this.locked) return;
+    const r = new Float64Array(F);
     for (let l = 1; l < F - 2; l++) {
       let sxy = 0, sxx = 0, syy = 0, om = 0;
       for (let t = 0; t < W; t++) om += at(this.eX, t + l);
       om /= W;
       for (let t = 0; t < W; t++) { const x = at(this.eX, t + l) - om, y = at(this.eM, t) - mm; sxy += x * y; sxx += x * x; syy += y * y; }
-      const r = sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0;
-      if (r > best) { best = r; lag = l; }
+      r[l] = sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0;
     }
-    if (best < 0.35) return;
+    // the echo must be its own bump: clearly above its neighbours on both sides.
+    // (the voice matched against itself just fades away smoothly with lag)
+    this.lastR = r;   // (for tests/diagnostics)
+    const S = 4;
+    let best = 0, lag = 0;
+    for (let l = Math.max(this.minLag, S + 1); l < F - 2 - S; l++) {
+      const v = r[l];
+      if (v < 0.42 || v <= best) continue;
+      let peak = true; for (let j = 1; j <= S; j++) if (r[l - j] > v || r[l + j] > v) { peak = false; break; }
+      // prominence relative to the headroom left: a small bump on a very high, ringing
+      // correlation still counts; a random wobble on a weak one doesn't
+      const nb = Math.max(r[l - S], r[l + S]);
+      if (!peak || v - nb < Math.max(0.03, 0.3 * (1 - nb))) continue;
+      best = v; lag = l;
+    }
+    if (!lag) return;
     if (this.delay && Math.abs(lag - this.delay) <= 2) this.delay = lag;
-    else if (this.cand && Math.abs(lag - this.cand) <= 2) { if (++this.candHits >= 2) { this.delay = lag; this.Hb.fill(0.02); } }
+    else if (this.cand && Math.abs(lag - this.cand) <= 2) { if (++this.candHits >= 2) { this.delay = lag; this.Hb.fill(0.004); } }
     else { this.cand = lag; this.candHits = 1; }
   }
 

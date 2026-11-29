@@ -332,7 +332,7 @@ export class MicEngine extends EventTarget {
     this.echoNode = null;
     if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
     try {
-      await ctx.audioWorklet.addModule('/mic/echo-worklet.js?v=548eed11d0');
+      await ctx.audioWorklet.addModule('/mic/echo-worklet.js?v=89d4326a8b');
       if (this.ctx !== ctx) return;                       // rebuilt meanwhile
       const node = new AudioWorkletNode(ctx, 'szv-echo', {
         numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [1],
